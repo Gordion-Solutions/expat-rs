@@ -25,6 +25,12 @@ waited for the end of the DOCTYPE), as libexpat does.
   whitespace between declarations comes as `Event::Whitespace`. With that
   option the events' source text covers the whole document.
 
+### Performance
+- Events are 128 bytes, not 200, and the lexer steps over a byte without
+  a call: 15% fewer instructions than 0.3.0. Throughput is 0.41–0.54x
+  libexpat 2.8.2's (0.3.0's README still gave 0.2.0's 0.56–0.79x; 0.3.0
+  measured 0.38–0.68x on the same machine).
+
 ### Fixed
 - After a parameter entity reference that isn't read, entity and
   attribute-list declarations are processed when the document is

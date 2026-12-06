@@ -10,7 +10,7 @@ memory-safety bugs.
 
 Project page: <https://gordionsolutions.co.uk/software/#expat-rs>
 
-> **Status:** released, 0.3.0 on
+> **Status:** released, 0.4.0 on
 > [crates.io](https://crates.io/crates/expat-rs); in active development.
 > Shipped: well-formedness checking, DOCTYPE /
 > internal-subset handling, entity expansion with billion-laughs /
@@ -25,7 +25,7 @@ Project page: <https://gordionsolutions.co.uk/software/#expat-rs>
 > chunks (`StreamParser`, like libexpat's `XML_Parse`), with identical
 > results. Hardened against hostile input (linear time on all inputs,
 > bounded entity expansion, no external reads by default) and fuzzed;
-> currently 0.56-0.79x libexpat's throughput. A libexpat-compatible C
+> currently 0.41-0.54x libexpat's throughput. A libexpat-compatible C
 > library, [`expat-capi`](expat-capi/), is built on it: CPython's XML and
 > whole test suites pass on it, as do Android's uses of libexpat. Not yet
 > built: the external DTD subset and parameter-entity expansion, and DTD
@@ -53,7 +53,7 @@ A memory-safe parser removes that class of bug.
 
 ```toml
 [dependencies]
-expat-rs = "0.3"
+expat-rs = "0.4"
 ```
 
 ```rust
