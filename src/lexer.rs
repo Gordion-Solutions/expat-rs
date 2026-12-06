@@ -237,7 +237,17 @@ impl<'a> Lexer<'a> {
     /// characters, so UTF-8 continuation bytes don't advance the column.
     fn bump(&mut self) {
         let at = self.pos.byte_offset;
-        self.pos = self.pos.advance_bytes(self.after_cr(at), &self.src[at..at + 1]);
+        let b = self.src[at];
+        match b {
+            // Completes a `\r\n`: no new line, and no column.
+            b'\n' if self.after_cr(at) => {}
+            b'\n' | b'\r' => {
+                self.pos.line += 1;
+                self.pos.column = 1;
+            }
+            _ => self.pos.column += u32::from(b & 0xC0 != 0x80),
+        }
+        self.pos.byte_offset += 1;
     }
 
     /// Move to `end` (≥ the current offset, on a character boundary),
@@ -320,8 +330,12 @@ impl<'a> Lexer<'a> {
 
     /// Advance past one Unicode codepoint by its UTF-8 byte length.
     fn bump_char(&mut self, byte_len: usize) {
-        let at = self.pos.byte_offset;
-        self.pos = self.pos.advance_bytes(self.after_cr(at), &self.src[at..at + byte_len]);
+        if byte_len == 1 {
+            return self.bump();
+        }
+        // A non-ASCII character: one column, and never a line end.
+        self.pos.column += 1;
+        self.pos.byte_offset += byte_len;
     }
 
     /// Scan a Name per §2.3 [Production 5]. Honours full Unicode
