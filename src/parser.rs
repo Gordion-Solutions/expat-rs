@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::chars::{is_name_char, Edition};
-use crate::external::EntityContext;
+use crate::external::{Context, EntityContext};
 use crate::entities::{AmplificationLimits, AttDecl, AttlistTable, Dtd, DtdDecl, EntityDef, EntityTable, ExpansionLimits};
 use crate::error::{ErrorKind, Position, Result, XmlError};
 use crate::event::{normalize_newlines, Attribute, EntityRaw, Event, Located, Span};
@@ -252,7 +252,7 @@ impl<'l> State<'l> {
     /// The context a parser for external entity `name` needs from here
     /// (namespace declarations are added on the way out, see `Namespaces`).
     pub(crate) fn entity_context(&self, name: String) -> EntityContext {
-        EntityContext {
+        EntityContext(Box::new(Context {
             name,
             entities: Arc::clone(&self.entities),
             attlists: Arc::clone(&self.attlists),
@@ -263,11 +263,12 @@ impl<'l> State<'l> {
             amplification: self.amplification,
             namespaces: None,
             open: self.open_entities.clone(),
-        }
+        }))
     }
 
     /// Set up to parse the content of the external entity `context` is for.
     pub(crate) fn enter_entity(&mut self, context: &EntityContext) {
+        let context = &*context.0;
         self.entities = Arc::clone(&context.entities);
         self.attlists = Arc::clone(&context.attlists);
         self.set_edition(context.edition);

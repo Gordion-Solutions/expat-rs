@@ -22,7 +22,12 @@ use crate::stream::StreamParser;
 /// What a parser for an external entity's content needs from the document
 /// that refers to it. Cheap to clone: the declaration tables are shared.
 #[derive(Clone)]
-pub struct EntityContext {
+pub struct EntityContext(pub(crate) Box<Context>);
+
+/// The context itself, boxed so that it doesn't make every [`crate::Event`]
+/// as large as itself.
+#[derive(Clone)]
+pub(crate) struct Context {
     pub(crate) name: String,
     pub(crate) entities: Arc<EntityTable>,
     pub(crate) attlists: Arc<AttlistTable>,
@@ -43,7 +48,7 @@ pub struct EntityContext {
 impl EntityContext {
     /// The name of the entity referred to.
     pub fn name(&self) -> &str {
-        &self.name
+        &self.0.name
     }
 
     /// A push parser for the entity's content: an optional text
@@ -61,9 +66,9 @@ impl EntityContext {
 impl fmt::Debug for EntityContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EntityContext")
-            .field("name", &self.name)
-            .field("namespaces", &self.namespaces)
-            .field("open", &self.open)
+            .field("name", &self.0.name)
+            .field("namespaces", &self.0.namespaces)
+            .field("open", &self.0.open)
             .finish_non_exhaustive()
     }
 }
@@ -73,11 +78,12 @@ impl fmt::Debug for EntityContext {
 /// declarations).
 impl PartialEq for EntityContext {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-            && Arc::ptr_eq(&self.entities, &other.entities)
-            && Arc::ptr_eq(&self.attlists, &other.attlists)
-            && self.namespaces == other.namespaces
-            && self.open == other.open
+        let (a, b) = (&self.0, &other.0);
+        a.name == b.name
+            && Arc::ptr_eq(&a.entities, &b.entities)
+            && Arc::ptr_eq(&a.attlists, &b.attlists)
+            && a.namespaces == b.namespaces
+            && a.open == b.open
     }
 }
 
