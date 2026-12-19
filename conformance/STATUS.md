@@ -89,10 +89,14 @@ on generated 25–56 MB documents, Intel i5-7600K:
 
 | Document | libexpat | expat-rs | Ratio |
 |---|---:|---:|---:|
-| records (attribute-heavy) | 95 MB/s | 75 MB/s | 0.79x |
-| articles (text-heavy) | 396 MB/s | 244 MB/s | 0.62x |
-| feed (namespaces) | 140 MB/s | 92 MB/s | 0.66x |
-| unicode (non-ASCII) | 192 MB/s | 107 MB/s | 0.56x |
+| records (attribute-heavy) | 78 MB/s | 42 MB/s | 0.53x |
+| articles (text-heavy) | 368 MB/s | 173 MB/s | 0.47x |
+| feed (namespaces) | 132 MB/s | 71 MB/s | 0.54x |
+| unicode (non-ASCII) | 180 MB/s | 73 MB/s | 0.41x |
+
+0.2.0 ran at 0.56–0.79x on the same machine, before what 0.3.0 added for
+libexpat compatibility (each event's position and source text,
+amplification limits, declaration events).
 
 `StreamParser` in 64 KB chunks runs at the same speed as `Parser`.
 

@@ -268,14 +268,14 @@ impl<'e, 'l> Expander<'e, 'l> {
                         Some(document) => {
                             // Reported for the caller to read, unless that
                             // would read an entity from inside itself.
-                            if document.open.iter().chain(&self.stack).any(|open| open == name) {
+                            if document.0.open.iter().chain(&self.stack).any(|open| open == name) {
                                 return Err(self.error(ErrorKind::RecursiveEntityRef, format!(
                                     "entity {name:?} refers to itself (No Recursion)")));
                             }
                             let mut context = document.clone();
-                            context.name = name.to_string();
-                            context.open.extend(self.stack.iter().cloned());
-                            context.open.push(name.to_string());
+                            context.0.name = name.to_string();
+                            context.0.open.extend(self.stack.iter().cloned());
+                            context.0.open.push(name.to_string());
                             self.events.push((Event::ExternalEntityRef {
                                 name: Cow::Owned(name.to_string()),
                                 system_id: Cow::Owned(system_id.clone()),

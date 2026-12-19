@@ -134,7 +134,7 @@ impl Namespaces {
             }
             // A parser for the entity's content resolves prefixes as here.
             Event::ExternalEntityRef { name, system_id, public_id, mut context } => {
-                context.namespaces = Some(self.in_scope());
+                context.0.namespaces = Some(self.in_scope());
                 out.push_back((Event::ExternalEntityRef { name, system_id, public_id, context }, span, entity_raw));
                 Ok(())
             }
