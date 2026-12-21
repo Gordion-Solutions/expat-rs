@@ -33,7 +33,7 @@ use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_ulonglong, c_void, CStr
 use std::ptr;
 
 use expat_rs::{
-    AmplificationLimits, ContentKind, ContentModel, Edition, EncodingMap, EntityContext, ErrorKind, Event, Located, MapEntry, Position, Quantifier, Span,
+    AmplificationLimits, ContentKind, ExpansionLimits, ContentModel, Edition, EncodingMap, EntityContext, ErrorKind, Event, Located, MapEntry, Position, Quantifier, Span,
     StreamParser, XmlError,
 };
 // Public for Rust callers in the same build (the Python package).
@@ -465,7 +465,8 @@ impl Shim {
                     .with_outside_whitespace()
                     .with_cdata_pieces()
                     .with_reparse_deferral(self.reparse_deferral.get())
-                    .with_amplification_limits(self.amplification.get());
+                    .with_amplification_limits(self.amplification.get())
+                    .with_expansion_limits(libexpat_expansion());
                 if self.ns_sep.is_some() {
                     p = p.with_namespaces();
                 }
@@ -2466,6 +2467,15 @@ static FEATURES: Features = Features([
     XML_Feature { feature: XML_FEATURE_GE, name: c"XML_GE".as_ptr(), value: 0 },
     XML_Feature { feature: XML_FEATURE_END, name: ptr::null(), value: 0 },
 ]);
+
+/// Entity expansion bounded as libexpat bounds it: by the amplification
+/// limits alone (`XML_SetBillionLaughsAttackProtection*`). expat-rs's own
+/// cap on the bytes expanded (1 MiB by default, per document) would reject
+/// documents libexpat accepts, such as a large one that uses entities
+/// throughout. The depth limit stays.
+fn libexpat_expansion() -> ExpansionLimits {
+    ExpansionLimits { max_expanded_bytes: usize::MAX, ..ExpansionLimits::default() }
+}
 
 /// `AmplificationLimits::default()`, as the feature list reports it (checked
 /// by a test).
