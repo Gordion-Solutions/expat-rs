@@ -122,6 +122,7 @@
 //! non-validating processor is permitted), DTD validation, XML 1.1, and a
 //! libexpat-compatible C API.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod chars;

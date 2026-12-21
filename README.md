@@ -164,6 +164,11 @@ parse` (or `stream_vs_whole`). Benchmarks: `bench/generate.py` then
 └── conformance/            # W3C suite runners and STATUS.md
 ```
 
+## Security
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md): privately, through
+GitHub's private vulnerability reporting or by email, not in a public issue.
+
 ## License
 
 MIT — see `LICENSE`. Same as libexpat (so contributions can flow either way
