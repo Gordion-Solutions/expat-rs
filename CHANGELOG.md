@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.4.0)
+## 0.4.0 — 2026-12-21
 
 The internal subset is read, and reported, declaration by declaration, so
 `StreamParser` delivers each declaration as soon as it is complete (it
