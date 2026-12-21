@@ -1,6 +1,8 @@
 # expat-rs
 
 [![CI](https://github.com/Gordion-Solutions/expat-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Gordion-Solutions/expat-rs/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/expat-rs.svg)](https://crates.io/crates/expat-rs)
+[![PyPI](https://img.shields.io/pypi/v/expat-rs.svg)](https://pypi.org/project/expat-rs/)
 
 A Rust XML 1.0 parser. Follows the Fifth Edition by default, with an
 option for Fourth Edition name rules (`Edition::Fourth`) to match parsers
@@ -30,6 +32,40 @@ Project page: <https://gordionsolutions.co.uk/software/#expat-rs>
 > whole test suites pass on it, as do Android's uses of libexpat. Not yet
 > built: the external DTD subset and parameter-entity expansion, and DTD
 > validation. See `conformance/STATUS.md`.
+
+## For Python users
+
+A drop-in for the standard library's `xml.parsers.expat`, published on PyPI
+as [`expat-rs`](https://pypi.org/project/expat-rs/). Prebuilt wheels for
+Linux (glibc and musl), macOS and Windows, on x86-64 and ARM; CPython 3.10
+and later; no Rust toolchain needed.
+
+```sh
+pip install expat-rs
+```
+
+Use it directly:
+
+```python
+import expat_rs
+
+p = expat_rs.ParserCreate()
+p.StartElementHandler = lambda name, attrs: print(name, attrs)
+p.Parse(b"<doc a='1'/>", True)
+```
+
+Or make the standard library use it for the rest of the process, so
+ElementTree (including its C accelerator), minidom, SAX and the rest parse
+with expat-rs:
+
+```python
+import expat_rs
+expat_rs.install()   # before importing xml.etree, xml.sax, ...
+```
+
+The API is libexpat 2.7.1's; behaviour is verified against libexpat 2.8.2.
+CPython's XML test suites pass through `install()` on Linux, macOS and
+Windows. Source, tests and details: [`python/`](python/).
 
 ## What this is
 
@@ -160,3 +196,5 @@ if a consumer needs a feature in both).
 - [ ] Full W3C conformance, as libexpat
 - [x] libexpat-compatible C library — [`expat-capi`](expat-capi/): CPython's
       test suites and Android's uses of libexpat pass on it
+- [x] Python package — [`expat-rs` on PyPI](https://pypi.org/project/expat-rs/),
+      a drop-in for `xml.parsers.expat` (0.1.0, 21 December 2026)

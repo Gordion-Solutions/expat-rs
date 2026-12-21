@@ -32,6 +32,7 @@ from ._pyexpat import (  # noqa: F401
     native_encoding,
     version_info,
 )
+from ._pyexpat import _package_version as __version__  # noqa: F401
 
 
 # Standard library modules that keep the parser they found when imported:
