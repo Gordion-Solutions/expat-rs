@@ -5,7 +5,12 @@ A memory-safe drop-in for Python's XML parser, `xml.parsers.expat`
 [expat-rs](https://github.com/Gordion-Solutions/expat-rs), an XML parser
 written in Rust.
 
-Work in progress: not yet released.
+```sh
+pip install expat-rs
+```
+
+Wheels for Linux (glibc and musl), macOS and Windows, on x86-64 and ARM,
+for CPython 3.10 and later.
 
 ```python
 from expat_rs import ParserCreate
