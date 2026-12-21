@@ -7,7 +7,7 @@ Report privately, not in a public issue:
 1. **GitHub private vulnerability reporting** (preferred): the
    [Report a vulnerability](https://github.com/Gordion-Solutions/expat-rs/security/advisories/new)
    button on this repository's Security tab.
-2. **Email**: security@gordionsolutions.co.uk.
+2. **Email**: security@huloco.com.
 
 Please include the version (crate, `expat-capi` tag or PyPI package), the
 input that triggers the problem (or a way to produce it), what happens and
