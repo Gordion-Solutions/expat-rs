@@ -29,7 +29,7 @@ use crate::event::{normalize_newlines, Attribute, EntityRaw, Event, Located, Spa
 /// Events produced while handling a token, each with its span.
 /// Events produced, with where they came from (see [`Located`]).
 pub(crate) type Out<'t> = VecDeque<(Event<'t>, Span, EntityRaw)>;
-use crate::expand::{ExpandSettings, Expander, ExternalLoader};
+use crate::expand::{ExpandSettings, Expander, ExternalLoader, Frame};
 use crate::lexer::Lexer;
 use crate::namespaces::Namespaces;
 use crate::token::Token;
@@ -137,11 +137,18 @@ pub(crate) struct State<'l> {
     /// Bytes of the document read so far (libexpat's "direct" bytes), for
     /// the amplification check.
     pub direct_bytes: u64,
-    /// Cumulative bytes of expanded entity content seen so far in this
-    /// document. The per-reference budget alone doesn't catch the
-    /// quadratic-blowup pattern (linear-size payload with N references to a
-    /// single benign-looking entity); the cumulative budget does.
+    /// Bytes of entity content expanded so far in this document, for the
+    /// amplification check (libexpat's "indirect" bytes). That check is
+    /// what catches the quadratic-blowup pattern (many references to one
+    /// benign-looking entity).
     expanded_bytes_total: usize,
+    /// Entities open in content, being expanded a token at a time (see
+    /// `step_entity`), for the reference at `frame_pos`, whose span is
+    /// `frame_span`; `frame_bytes` is how much it has brought in so far.
+    frames: Vec<Frame>,
+    frame_span: Span,
+    frame_pos: Position,
+    frame_bytes: usize,
 }
 
 impl<'l> State<'l> {
@@ -176,6 +183,10 @@ impl<'l> State<'l> {
             amplification: AmplificationLimits::default(),
             direct_bytes: 0,
             expanded_bytes_total: 0,
+            frames: Vec::new(),
+            frame_span: Span { start: Position::start(), end: Position::start() },
+            frame_pos: Position::start(),
+            frame_bytes: 0,
         }
     }
 
@@ -238,6 +249,10 @@ impl<'l> State<'l> {
             edition: self.edition,
             entity_declared_wfc: self.entity_declared_wfc,
             cdata_pieces: self.cdata_pieces,
+            amplification: self.amplification,
+            direct_bytes: self.direct_bytes,
+            expanded_before: self.expanded_bytes_total - self.frame_bytes,
+            expanded: self.frame_bytes,
         };
         Expander::new(
             &self.entities,
@@ -309,29 +324,36 @@ impl<'l> State<'l> {
         Ok(())
     }
 
-    /// Add the bytes one reference expanded to the document-wide total.
-    /// The per-reference budget alone doesn't catch the quadratic-blowup
-    /// pattern (many references to one benign-looking entity); this does.
-    fn charge(&mut self, bytes: usize) -> Result<()> {
+    /// Add the bytes one reference expanded to the document-wide total (the
+    /// expander has checked the amplification limit as it went).
+    fn charge(&mut self, bytes: usize) {
         self.expanded_bytes_total = self.expanded_bytes_total.saturating_add(bytes);
-        // libexpat's billion-laughs protection (see AmplificationLimits).
-        let direct = self.direct_bytes.max(1);
-        let total = direct.saturating_add(self.expanded_bytes_total as u64);
-        if total >= self.amplification.activation_threshold
-            && total as f64 / direct as f64 > self.amplification.maximum_factor as f64
-        {
-            return Err(self.not_wf(ErrorKind::AmplificationLimitBreach, format!(
-                "input amplification factor {:.2} exceeds the maximum of {} \
-                 (from DTD and entities)",
-                total as f64 / direct as f64, self.amplification.maximum_factor)));
+    }
+
+    /// Run `f` on an expander holding the open entities, then deliver the
+    /// events it produced and account for what it brought in.
+    fn expand<'t>(&mut self, f: impl FnOnce(&mut Expander<'_, 'l>) -> Result<()>, out: &mut Out<'t>) -> Result<()> {
+        let frames = std::mem::take(&mut self.frames);
+        let mut x = self.expander();
+        x.frames = frames;
+        f(&mut x)?;
+        let (used, events, frames) = (x.expanded, std::mem::take(&mut x.events), std::mem::take(&mut x.frames));
+        self.frames = frames;
+        self.charge(used - self.frame_bytes);
+        self.frame_bytes = if self.frames.is_empty() { 0 } else { used };
+        events.into_iter().try_for_each(|(e, raw)| self.emit_from(e, raw, out))
+    }
+
+    /// Expand the open entities by one token, if any are open: drivers call
+    /// this until it returns `false` before reading more of the document.
+    pub(crate) fn step_entity<'t>(&mut self, out: &mut Out<'t>) -> Result<bool> {
+        if self.frames.is_empty() {
+            return Ok(false);
         }
-        if self.expanded_bytes_total > self.expansion_limits.max_expanded_bytes {
-            return Err(self.not_wf(ErrorKind::AmplificationLimitBreach, format!(
-                "cumulative entity expansion exceeded {} bytes — \
-                 possible quadratic-blowup payload",
-                self.expansion_limits.max_expanded_bytes)));
-        }
-        Ok(())
+        self.span = self.frame_span;
+        self.last_pos = self.frame_pos;
+        self.expand(|x| x.step().map(drop), out)?;
+        Ok(true)
     }
 
     /// Event attributes for a start tag: normalised values (§3.3.3), entity
@@ -340,7 +362,7 @@ impl<'l> State<'l> {
         let mut x = self.expander();
         let out = x.attributes(element, attrs, false)?;
         let used = x.expanded;
-        self.charge(used)?;
+        self.charge(used);
         Ok(out)
     }
 
@@ -408,7 +430,7 @@ impl<'l> State<'l> {
                 DtdDecl::Entity { name, parameter, def } => {
                     let event = match &def {
                         EntityDef::Internal(text) => Event::EntityDecl {
-                            name: Cow::Owned(name.clone()), parameter, value: Some(Cow::Owned(text.clone())),
+                            name: Cow::Owned(name.clone()), parameter, value: Some(Cow::Owned(text.to_string())),
                             system_id: None, public_id: None, notation: None,
                         },
                         EntityDef::External { system_id, public_id, notation, .. } => Event::EntityDecl {
@@ -646,8 +668,8 @@ impl<'l> State<'l> {
                 self.emit(Event::ProcessingInstruction { target: Cow::Borrowed(target), body: normalize_newlines(body) }, out)
             }
             // Entity references: built-in (always available) or DTD-declared.
-            // Replacement text is checked, budgeted against billion-laughs /
-            // quadratic-blowup, and its events delivered in place.
+            // An entity with replacement text is opened, then read a token
+            // at a time by `step_entity`, checked as it goes.
             Token::EntityRef(name) => {
                 if !self.in_content() {
                     return Err(self.not_wf(ErrorKind::InvalidToken, "entity reference outside the root element"));
@@ -655,11 +677,8 @@ impl<'l> State<'l> {
                 if let Some(text) = crate::entities::builtin_entity(name) {
                     return self.emit(Event::Text(Cow::Borrowed(text)), out);
                 }
-                let mut x = self.expander();
-                x.check_content_entity(name, None)?;
-                let (used, events) = (x.expanded, std::mem::take(&mut x.events));
-                self.charge(used)?;
-                events.into_iter().try_for_each(|(e, raw)| self.emit_from(e, raw, out))
+                (self.frame_span, self.frame_pos, self.frame_bytes) = (self.span, self.last_pos, 0);
+                self.expand(|x| x.check_content_entity(name, None), out)
             }
             Token::CharRef(c) => {
                 if !self.in_content() {
@@ -743,8 +762,10 @@ impl<'a> Parser<'a> {
         self
     }
 
-    /// Configure entity-expansion limits — defaults are conservative and
-    /// suitable for adversarial input. Lower for stricter mitigation.
+    /// Configure entity-expansion limits: nesting depth (20 by default) and
+    /// an optional cap on the bytes one reference brings in (none by
+    /// default, as in libexpat; the document as a whole is bounded by
+    /// [`AmplificationLimits`]).
     pub fn with_expansion_limits(mut self, limits: ExpansionLimits) -> Self {
         self.state.expansion_limits = limits;
         self
@@ -773,6 +794,9 @@ impl<'a> Parser<'a> {
             }
             if self.done {
                 return Ok(None);
+            }
+            if self.state.step_entity(&mut self.out)? {
+                continue;
             }
             let start = self.lexer.position();
             self.state.last_pos = start;

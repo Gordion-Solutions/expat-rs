@@ -15,23 +15,27 @@
 //!   <!ENTITY c "&b;&b;&b;&b;&b;">     <!-- 5×b = 25×a -->
 //!   ...                                <!-- exponential -->
 //!
-//! Mitigation (in `crate::expand`) is a hard recursion-depth cap and a hard
-//! cumulative expansion-size cap. Either limit triggers an error rather
-//! than letting the parser do unbounded work.
+//! Mitigation is libexpat's: a recursion-depth cap (in `crate::expand`) and
+//! a cap on the document's amplification factor ([`AmplificationLimits`]),
+//! which bounds the bytes expanded across the whole document by the size of
+//! the document. A per-reference byte cap is available but off by default.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use crate::chars::decode_char_ref;
 use crate::error::Position;
 
-/// Hard limits on entity expansion. Defaults match the conservative end of
-/// what's reasonable for adversarial input; library callers will be able to
-/// tune these in a future config API.
+/// Limits on a single entity expansion: nesting depth, and optionally its
+/// size. The document as a whole is bounded by [`AmplificationLimits`].
 #[derive(Clone, Copy, Debug)]
 pub struct ExpansionLimits {
     /// Maximum depth of nested entity references during a single expansion.
     pub max_depth: usize,
-    /// Maximum *total* number of bytes any single entity reference may
-    /// expand to (sums across all nested references).
+    /// Maximum number of bytes a single expansion may produce, summed
+    /// across the references nested in it: one entity reference in content,
+    /// or all those in one start tag's attributes. `usize::MAX` (the
+    /// default) means no cap, as in libexpat; set one to bound the memory a
+    /// single attribute value can take in a large document.
     pub max_expanded_bytes: usize,
 }
 
@@ -39,7 +43,7 @@ impl Default for ExpansionLimits {
     fn default() -> Self {
         Self {
             max_depth: 20,
-            max_expanded_bytes: 1024 * 1024, // 1 MiB
+            max_expanded_bytes: usize::MAX,
         }
     }
 }
@@ -57,6 +61,22 @@ pub struct AmplificationLimits {
     pub maximum_factor: f32,
 }
 
+impl AmplificationLimits {
+    /// The amplification factor, if `direct` bytes of document and
+    /// `expanded` bytes from entities breach these limits.
+    pub(crate) fn breached(&self, direct: u64, expanded: usize) -> Option<f64> {
+        let direct = direct.max(1);
+        let total = direct.saturating_add(expanded as u64);
+        let factor = total as f64 / direct as f64;
+        (total >= self.activation_threshold && factor > self.maximum_factor as f64).then_some(factor)
+    }
+
+    pub(crate) fn message(&self, factor: f64) -> String {
+        format!("input amplification factor {factor:.2} exceeds the maximum of {} \
+                 (from DTD and entities)", self.maximum_factor)
+    }
+}
+
 impl Default for AmplificationLimits {
     fn default() -> Self {
         Self { activation_threshold: 8 * 1024 * 1024, maximum_factor: 100.0 }
@@ -69,7 +89,7 @@ pub(crate) enum EntityDef {
     /// Internal entity. Holds the *replacement text*: the literal value with
     /// character references already expanded (§4.5) and general entity
     /// references left in place, to be expanded where the entity is used.
-    Internal(String),
+    Internal(Arc<str>),
     /// External entity (§4.2.2). Unparsed if declared with `NDATA`.
     External { system_id: String, public_id: Option<String>, unparsed: bool, notation: Option<String> },
 }
@@ -133,7 +153,7 @@ impl EntityTable {
     #[allow(dead_code)]
     pub(crate) fn declare(&mut self, name: String, value: String) {
         let text = expand_char_refs(&value);
-        self.declare_def(name, EntityDef::Internal(text));
+        self.declare_def(name, EntityDef::Internal(text.into()));
     }
 
     /// Per §4.2, the first declaration of an entity is binding; later ones

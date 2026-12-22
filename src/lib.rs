@@ -86,9 +86,11 @@
 //!
 //! # Safety against hostile input
 //!
-//! - **Entity expansion is bounded** ([`ExpansionLimits`]): depth and
-//!   total size, per reference and per document, against billion-laughs
-//!   and quadratic-blowup payloads.
+//! - **Entity expansion is bounded** as libexpat bounds it, against
+//!   billion-laughs and quadratic-blowup payloads: by the document's
+//!   amplification factor ([`AmplificationLimits`]), checked as each entity
+//!   is entered, and by nesting depth ([`ExpansionLimits`]). Entities are
+//!   expanded as they are read, so memory doesn't grow with an expansion.
 //! - **External entities are never read** unless you install a loader
 //!   with [`Parser::with_external_loader`], which rules out XXE-style file
 //!   disclosure by default.
