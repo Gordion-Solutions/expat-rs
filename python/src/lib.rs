@@ -107,7 +107,7 @@ pub struct XmlParser {
     itself: Cell<XML_Parser>,
     handlers: RefCell<Vec<Option<Py<PyAny>>>>,
     /// The `intern` dictionary, or None when names aren't interned.
-    intern: Option<Py<PyAny>>,
+    intern: Option<Py<PyDict>>,
     /// Character data held while `buffer_text` is on.
     buffer: RefCell<Option<String>>,
     buffer_size: Cell<usize>,
@@ -195,18 +195,33 @@ fn text(s: *const c_char) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// `len` bytes from the parser as Python text.
-fn text_len(s: *const c_char, len: c_int) -> String {
-    if s.is_null() || len <= 0 {
-        return String::new();
+/// A C string from the parser as a Python str, made in one step.
+fn py_text<'py>(py: Python<'py>, s: *const c_char) -> Option<Bound<'py, PyAny>> {
+    if s.is_null() {
+        return None;
     }
-    // SAFETY: the parser passes `len` readable bytes at `s`.
+    // SAFETY: a non-null string from the parser is NUL-terminated.
+    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+    Some(match std::str::from_utf8(bytes) {
+        Ok(t) => PyString::new(py, t).into_any(),
+        Err(_) => PyString::new(py, &String::from_utf8_lossy(bytes)).into_any(),
+    })
+}
+
+/// `len` bytes from the parser as text, borrowed when they are UTF-8 (as
+/// the parser's always are).
+fn text_len<'a>(s: *const c_char, len: c_int) -> std::borrow::Cow<'a, str> {
+    if s.is_null() || len <= 0 {
+        return "".into();
+    }
+    // SAFETY: the parser passes `len` readable bytes at `s`, valid for the
+    // callback this is called in.
     let bytes = unsafe { std::slice::from_raw_parts(s as *const u8, len as usize) };
-    String::from_utf8_lossy(bytes).into_owned()
+    String::from_utf8_lossy(bytes)
 }
 
 impl XmlParser {
-    fn new(itself: XML_Parser, intern: Option<Py<PyAny>>, parent: Option<Py<XmlParser>>) -> Self {
+    fn new(itself: XML_Parser, intern: Option<Py<PyDict>>, parent: Option<Py<XmlParser>>) -> Self {
         XmlParser {
             itself: Cell::new(itself),
             handlers: RefCell::new((0..HANDLERS.len()).map(|_| None).collect()),
@@ -296,13 +311,17 @@ impl XmlParser {
     }
 
     /// A name, interned through the `intern` dictionary if there is one.
+    /// The lookup and insert are the dictionary's own, as in CPython,
+    /// which doesn't call a subclass's methods either.
     fn name<'py>(&self, py: Python<'py>, s: *const c_char) -> PyResult<Bound<'py, PyAny>> {
-        let Some(t) = text(s) else { return Ok(py.None().into_bound(py)) };
-        let value = PyString::new(py, &t).into_any();
-        match &self.intern {
-            Some(d) => d.bind(py).call_method1("setdefault", (value.clone(), value)),
-            None => Ok(value),
+        let Some(value) = py_text(py, s) else { return Ok(py.None().into_bound(py)) };
+        let Some(d) = &self.intern else { return Ok(value) };
+        let d = d.bind(py);
+        if let Some(known) = d.get_item(&value)? {
+            return Ok(known);
         }
+        d.set_item(&value, &value)?;
+        Ok(value)
     }
 
     /// Installs or removes the C callback for `h`.
@@ -412,7 +431,11 @@ unsafe fn parser_of<'a>(ud: *mut c_void) -> &'a XmlParser {
 fn with_parser<R: Default>(ud: *mut c_void, f: impl FnOnce(Python<'_>, &XmlParser) -> R) -> R {
     // SAFETY: every callback is installed on a parser whose user data is its XmlParser.
     let this = unsafe { parser_of(ud) };
-    Python::attach(|py| f(py, this))
+    // SAFETY: the callbacks run only inside XML_Parse, which is only called
+    // from `parse_bytes`, attached to the interpreter (it holds a
+    // `Python` token) on this thread.
+    let py = unsafe { Python::assume_attached() };
+    f(py, this)
 }
 
 unsafe extern "C" fn cb_start_element(ud: *mut c_void, name: *const c_char, atts: *mut *const c_char) {
@@ -434,7 +457,7 @@ unsafe extern "C" fn cb_start_element(ud: *mut c_void, name: *const c_char, atts
                 for i in 0..count {
                     // SAFETY: index below the terminator.
                     let s = unsafe { *atts.add(i) };
-                    if i % 2 == 0 { list.append(this.name(py, s)?)? } else { list.append(text(s))? }
+                    if i % 2 == 0 { list.append(this.name(py, s)?)? } else { list.append(py_text(py, s))? }
                 }
                 list.into_any()
             } else {
@@ -442,7 +465,7 @@ unsafe extern "C" fn cb_start_element(ud: *mut c_void, name: *const c_char, atts
                 for i in (0..count).step_by(2) {
                     // SAFETY: indexes below the terminator, in pairs.
                     let (n, v) = unsafe { (*atts.add(i), *atts.add(i + 1)) };
-                    dict.set_item(this.name(py, n)?, text(v))?;
+                    dict.set_item(this.name(py, n)?, py_text(py, v))?;
                 }
                 dict.into_any()
             };
@@ -513,7 +536,7 @@ unsafe extern "C" fn cb_character_data(ud: *mut c_void, s: *const c_char, len: c
             }
         } else if let Some(h) = this.handler(py, H::CharacterData) {
             // Not buffering, or too big to buffer: delivered on its own.
-            this.call(py, &h, (data,));
+            this.call(py, &h, (PyString::new(py, &data),));
         }
     })
 }
@@ -847,7 +870,7 @@ fn with_handler_frame(py: Python<'_>, h: H, err: PyErr) -> PyErr {
 fn make_parser(
     py: Python<'_>,
     itself: XML_Parser,
-    intern: Option<Py<PyAny>>,
+    intern: Option<Py<PyDict>>,
     parent: Option<Py<XmlParser>>,
 ) -> PyResult<Py<XmlParser>> {
     if itself.is_null() {
@@ -1089,7 +1112,7 @@ impl XmlParser {
 
     #[getter(intern)]
     fn get_intern(&self, py: Python<'_>) -> Py<PyAny> {
-        self.intern.as_ref().map_or_else(|| py.None(), |d| d.clone_ref(py))
+        self.intern.as_ref().map_or_else(|| py.None(), |d| d.clone_ref(py).into_any())
     }
 
     #[getter(ErrorCode)]
@@ -1253,9 +1276,9 @@ fn parser_create(
         }
     }
     let intern = match intern_arg {
-        None => Some(PyDict::new(py).into_any().unbind()),
+        None => Some(PyDict::new(py).unbind()),
         Some(v) if v.is_none() => None,
-        Some(v) if v.is_instance_of::<PyDict>() => Some(v.unbind()),
+        Some(v) if v.is_instance_of::<PyDict>() => Some(v.cast_into::<PyDict>()?.unbind()),
         Some(_) => return Err(PyTypeError::new_err("intern must be a dictionary")),
     };
     let encoding = encoding.map(CString::new).transpose().map_err(|e| PyValueError::new_err(e.to_string()))?;

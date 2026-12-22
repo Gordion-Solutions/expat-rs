@@ -31,6 +31,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_ulonglong, c_void, CStr, CString};
 use std::ptr;
+use std::rc::Rc;
 
 use expat_rs::{
     AmplificationLimits, ContentKind, ContentModel, Edition, EncodingMap, EntityContext, ErrorKind, Event, Located, MapEntry, Position, Quantifier, Span,
@@ -214,6 +215,25 @@ enum Status {
     Failed,
 }
 
+/// Expanded names by namespace URI, then QName; and those without a
+/// namespace by QName alone, saving a lookup in documents without one.
+#[derive(Default)]
+struct NameTable {
+    plain: HashMap<Box<str>, Rc<CStr>>,
+    by_uri: HashMap<Box<str>, HashMap<Box<str>, Rc<CStr>>>,
+}
+
+/// A start tag's attributes as C strings, kept between tags so each
+/// doesn't allocate them anew: the names, the NUL-terminated values in one
+/// block, and the pointer array.
+#[derive(Default)]
+struct AttsScratch {
+    names: Vec<Rc<CStr>>,
+    values: Vec<u8>,
+    ends: Vec<usize>,
+    atts: Vec<*const c_char>,
+}
+
 /// The object an `XML_Parser` points to.
 ///
 /// `#[repr(C)]` with the user data first: expat.h's `XML_GetUserData`
@@ -225,7 +245,12 @@ pub struct Shim {
     /// `XML_SetUnknownEncodingHandler`'s handler and its data.
     unknown_encoding: Cell<(UnknownEncodingHandler, *mut c_void)>,
     /// Expanded names of the open elements, innermost last, for end tags.
-    open: RefCell<Vec<CString>>,
+    open: RefCell<Vec<Rc<CStr>>>,
+    /// Expanded names made so far, by namespace URI (empty for none) and
+    /// QName: made once per distinct name, as libexpat keeps one entry per
+    /// element type and attribute name.
+    names: RefCell<NameTable>,
+    atts: RefCell<AttsScratch>,
     status: Cell<Status>,
     error: Cell<XML_Error>,
     /// Position reported by `XML_GetCurrent*`: the start of the event being
@@ -371,6 +396,8 @@ impl Shim {
             handlers: Handlers::default(),
             unknown_encoding: Cell::new((None, ptr::null_mut())),
             open: RefCell::new(Vec::new()),
+            names: RefCell::new(NameTable::default()),
+            atts: RefCell::new(AttsScratch::default()),
             status: Cell::new(Status::NotStarted),
             error: Cell::new(XML_ERROR_NONE),
             pos: Cell::new(Position::start()),
@@ -1045,6 +1072,29 @@ impl Shim {
     /// The name a namespace-processing libexpat reports: `uri<sep>local`,
     /// with `<sep>prefix` added when triplets are on; names in no namespace
     /// stay as written.
+    /// [`expanded_name`](Self::expanded_name), made once per distinct name.
+    fn name_of(&self, qname: &str, namespace: Option<&str>) -> Rc<CStr> {
+        let Ok(mut names) = self.names.try_borrow_mut() else {
+            return self.expanded_name(qname, namespace).into();
+        };
+        // Only a namespace parser expands names with the URI.
+        let table = match namespace.filter(|_| self.ns_sep.is_some()) {
+            None => &mut names.plain,
+            Some(uri) => {
+                if !names.by_uri.contains_key(uri) {
+                    names.by_uri.insert(uri.into(), HashMap::new());
+                }
+                names.by_uri.get_mut(uri).expect("inserted")
+            }
+        };
+        if let Some(n) = table.get(qname) {
+            return n.clone();
+        }
+        let n: Rc<CStr> = self.expanded_name(qname, namespace).into();
+        table.insert(qname.into(), n.clone());
+        n
+    }
+
     fn expanded_name(&self, qname: &str, namespace: Option<&str>) -> CString {
         match (self.ns_sep, namespace) {
             (Some(sep), Some(uri)) => {
@@ -1238,22 +1288,44 @@ impl Shim {
                     attributes.iter().position(|a| a.name == id.as_str())
                 });
                 self.id_index.set(id.map_or(-1, |i| 2 * i as c_int));
-                let n = self.expanded_name(&name, namespace.as_deref());
+                let n = self.name_of(&name, namespace.as_deref());
                 if let Ok(mut open) = self.open.try_borrow_mut() {
                     open.push(n.clone());
                 }
                 match h.start_element.get() {
                     Some(f) => {
-                        let strings: Vec<CString> = attributes
-                            .iter()
-                            .flat_map(|a| [self.expanded_name(&a.name, a.namespace.as_deref()), cstr(&a.value)])
-                            .collect();
-                        let mut atts: Vec<*const c_char> = strings.iter().map(|s| s.as_ptr()).collect();
+                        // Taken for the call: a handler may start another
+                        // parse (of an external entity) on this one.
+                        let mut scratch = self.atts.take();
+                        let AttsScratch { names, values, ends, atts } = &mut scratch;
+                        names.clear();
+                        values.clear();
+                        ends.clear();
+                        atts.clear();
+                        for a in attributes.iter() {
+                            names.push(self.name_of(&a.name, a.namespace.as_deref()));
+                            // A NUL in a value ends it, as `cstr` would make it
+                            // empty: libexpat's C strings can't hold one.
+                            let v = a.value.as_bytes();
+                            values.extend_from_slice(if v.contains(&0) { &[] } else { v });
+                            values.push(0);
+                            ends.push(values.len());
+                        }
+                        // The pointers are taken once `values` is complete,
+                        // so it no longer moves.
+                        let mut start = 0;
+                        for (name, end) in names.iter().zip(ends.iter()) {
+                            atts.push(name.as_ptr());
+                            atts.push(values[start..].as_ptr().cast());
+                            start = *end;
+                        }
                         atts.push(ptr::null());
                         // SAFETY: registered StartElementHandler; the name and
                         // the null-terminated name/value array of C strings
                         // stay valid for the call.
                         unsafe { f(ud, n.as_ptr(), atts.as_mut_ptr()) };
+                        names.clear();
+                        self.atts.replace(scratch);
                         if self.stop_requested.get() && l.raw.ends_with("/>") {
                             self.stop_in_empty_tag.set(true);
                         }
@@ -1266,7 +1338,7 @@ impl Shim {
             Event::EndElement(name) => {
                 // libexpat reports the end with the start tag's expanded
                 // name; expat-rs's EndElement carries the QName.
-                let n = self.open.try_borrow_mut().ok().and_then(|mut o| o.pop()).unwrap_or_else(|| cstr(&name));
+                let n = self.open.try_borrow_mut().ok().and_then(|mut o| o.pop()).unwrap_or_else(|| cstr(&name).into());
                 let is_empty_tag = |raw: &str| raw.starts_with('<') && raw.ends_with("/>");
                 let empty_tag = is_empty_tag(l.raw);
                 if empty_tag && h.start_element.get().is_some() {
@@ -1792,6 +1864,12 @@ impl Shim {
     /// came from (see `Located::entity_raw`), which the default handler
     /// gets instead of `raw`.
     fn character_data(&self, text: &str, raw: &str, from: Option<&str>, start: Position, start_input: usize) {
+        // Nothing receives it: skip the per-line work. The positions it
+        // would set are only read in handlers, and are set again before the
+        // next one and when the parse call returns.
+        if self.handlers.character_data.get().is_none() && self.handlers.default.get().is_none() {
+            return;
+        }
         if from.is_none() && is_source(text, raw) {
             let bytes = raw.as_bytes();
             let (mut at, mut piece_start, mut i) = ((start, start_input), 0, 0);
@@ -2326,6 +2404,7 @@ pub unsafe extern "C" fn XML_SetReturnNSTriplet(parser: XML_Parser, do_nst: c_in
     if let Some(p) = unsafe { shim(parser) } {
         if p.status.get() == Status::NotStarted {
             p.ns_triplets.set(do_nst != 0);
+            *p.names.borrow_mut() = NameTable::default();
         }
     }
 }
