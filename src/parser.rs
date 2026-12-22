@@ -762,8 +762,10 @@ impl<'a> Parser<'a> {
         self
     }
 
-    /// Configure entity-expansion limits — defaults are conservative and
-    /// suitable for adversarial input. Lower for stricter mitigation.
+    /// Configure entity-expansion limits: nesting depth (20 by default) and
+    /// an optional cap on the bytes one reference brings in (none by
+    /// default, as in libexpat; the document as a whole is bounded by
+    /// [`AmplificationLimits`]).
     pub fn with_expansion_limits(mut self, limits: ExpansionLimits) -> Self {
         self.state.expansion_limits = limits;
         self
