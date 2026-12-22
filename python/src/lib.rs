@@ -1312,6 +1312,8 @@ fn _pyexpat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let v = XML_ExpatVersionInfo();
     m.add("version_info", (v.major, v.minor, v.micro))?;
     m.add("native_encoding", "UTF-8")?;
+    // The package's version, for `expat_rs.__version__`.
+    m.add("_package_version", env!("CARGO_PKG_VERSION"))?;
     m.add("XML_PARAM_ENTITY_PARSING_NEVER", 0)?;
     m.add("XML_PARAM_ENTITY_PARSING_UNLESS_STANDALONE", 1)?;
     m.add("XML_PARAM_ENTITY_PARSING_ALWAYS", 2)?;

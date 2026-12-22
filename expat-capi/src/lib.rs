@@ -2439,17 +2439,38 @@ pub extern "C" fn XML_ExpatVersionInfo() -> XML_Expat_Version {
 
 /// The static feature list: a wrapper so the raw name pointers can live in
 /// a `static`.
-struct Features([XML_Feature; 5]);
+struct Features([XML_Feature; 7]);
 // SAFETY: the list is immutable and its pointers point at static strings.
 unsafe impl Sync for Features {}
 
+/// What libexpat 2.7.1's list would hold for a build that does what this
+/// one does, in its order: general entities (`XML_GE`) and billion-laughs
+/// protection, with expat-rs's default limits. Left out, as libexpat leaves
+/// them out when it lacks them: `XML_DTD` (parameter entities and the
+/// external subset aren't read) and `XML_CONTEXT_BYTES` (no input context
+/// is kept; see `XML_GetInputContext`).
 static FEATURES: Features = Features([
     XML_Feature { feature: XML_FEATURE_SIZEOF_XML_CHAR, name: c"sizeof(XML_Char)".as_ptr(), value: 1 },
     XML_Feature { feature: XML_FEATURE_SIZEOF_XML_LCHAR, name: c"sizeof(XML_LChar)".as_ptr(), value: 1 },
     XML_Feature { feature: XML_FEATURE_NS, name: c"XML_NS".as_ptr(), value: 0 },
-    XML_Feature { feature: XML_FEATURE_CONTEXT_BYTES, name: c"XML_CONTEXT_BYTES".as_ptr(), value: 0 },
+    XML_Feature {
+        feature: XML_FEATURE_BILLION_LAUGHS_ATTACK_PROTECTION_MAXIMUM_AMPLIFICATION_DEFAULT,
+        name: c"XML_BLAP_MAX_AMP".as_ptr(),
+        value: BLAP_MAX_AMP,
+    },
+    XML_Feature {
+        feature: XML_FEATURE_BILLION_LAUGHS_ATTACK_PROTECTION_ACTIVATION_THRESHOLD_DEFAULT,
+        name: c"XML_BLAP_ACT_THRES".as_ptr(),
+        value: BLAP_ACT_THRES,
+    },
+    XML_Feature { feature: XML_FEATURE_GE, name: c"XML_GE".as_ptr(), value: 0 },
     XML_Feature { feature: XML_FEATURE_END, name: ptr::null(), value: 0 },
 ]);
+
+/// `AmplificationLimits::default()`, as the feature list reports it (checked
+/// by a test).
+const BLAP_MAX_AMP: c_long = 100;
+const BLAP_ACT_THRES: c_long = 8 * 1024 * 1024;
 
 #[no_mangle]
 pub extern "C" fn XML_GetFeatureList() -> *const XML_Feature {
@@ -2607,5 +2628,17 @@ mod resources {
             XML_ParserFree(p);
         }
         assert_eq!(COUNT.load(std::sync::atomic::Ordering::Relaxed), n);
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn feature_list_reports_the_default_limits() {
+        let limits = expat_rs::AmplificationLimits::default();
+        assert_eq!(BLAP_MAX_AMP as f64, limits.maximum_factor as f64);
+        assert_eq!(BLAP_ACT_THRES as u64, limits.activation_threshold);
     }
 }

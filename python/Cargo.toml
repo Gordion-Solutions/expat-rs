@@ -1,6 +1,6 @@
 [package]
 name = "expat-rs-python"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.83"
 description = "Python bindings: a drop-in for xml.parsers.expat on expat-rs"

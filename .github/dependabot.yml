@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # The workspace (the crate, expat-capi) and the two crates with their own
+  # lockfiles.
+  - package-ecosystem: cargo
+    directories: ["/", "/python", "/fuzz"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+
+  # Actions are pinned to commits; this keeps the pins current.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
