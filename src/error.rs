@@ -23,6 +23,22 @@ pub(crate) fn line_breaks(after_cr: bool, run: &[u8]) -> (u32, usize) {
     (n, line_start)
 }
 
+/// Whether `run` holds a `\n` or `\r`, eight bytes at a time.
+fn has_line_end(run: &[u8]) -> bool {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    // Non-zero if any byte of `v` is zero.
+    let zero_byte = |v: u64| v.wrapping_sub(ONES) & !v & HIGHS;
+    let mut chunks = run.chunks_exact(8);
+    for chunk in &mut chunks {
+        let v = u64::from_ne_bytes(chunk.try_into().expect("eight bytes"));
+        if zero_byte(v ^ (ONES * u64::from(b'\n'))) | zero_byte(v ^ (ONES * u64::from(b'\r'))) != 0 {
+            return true;
+        }
+    }
+    chunks.remainder().iter().any(|&b| b == b'\n' || b == b'\r')
+}
+
 /// Characters in UTF-8 `bytes` (bytes that aren't continuation bytes).
 fn chars(bytes: &[u8]) -> u32 {
     bytes.iter().filter(|&&b| b & 0xC0 != 0x80).count() as u32
@@ -55,6 +71,12 @@ impl Position {
     /// As `advance`, over UTF-8 bytes; `after_cr` says whether the byte
     /// just before `run` was `\r` (so a leading `\n` ends no new line).
     pub(crate) fn advance_bytes(mut self, after_cr: bool, run: &[u8]) -> Position {
+        // Most runs hold no line end: only characters to count.
+        if !has_line_end(run) {
+            self.column += chars(run);
+            self.byte_offset += run.len();
+            return self;
+        }
         match line_breaks(after_cr, run) {
             // A `\n` that completes a `\r\n` ends no line and takes no column.
             (0, line_start) => self.column += chars(&run[line_start..]),
@@ -260,3 +282,24 @@ impl XmlError {
 
 /// `Result` with [`XmlError`] as the error type.
 pub type Result<T> = std::result::Result<T, XmlError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_line_end_finds_line_ends_anywhere() {
+        assert!(!has_line_end(b""));
+        assert!(!has_line_end("plain text without one, é and 漢字 too".as_bytes()));
+        for len in 1..40 {
+            for at in 0..len {
+                for end in *b"\n\r" {
+                    let mut run = vec![b'a'; len];
+                    run[at] = end;
+                    assert!(has_line_end(&run), "len {len}, at {at}");
+                }
+            }
+            assert!(!has_line_end(&vec![0x8D; len]), "len {len}");
+        }
+    }
+}

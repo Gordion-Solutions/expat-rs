@@ -83,6 +83,20 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// A lexer over an internal entity's replacement text, which is known
+    /// to hold only characters §2.2 allows (it comes from the document and
+    /// checked character references), so it isn't scanned. A U+FEFF at its
+    /// start is a character (from `&#xFEFF;`), not a byte order mark, as in
+    /// libexpat.
+    pub(crate) fn new_checked(src: &'a str) -> Self {
+        debug_assert!(first_invalid_char(src).is_none());
+        let mut lexer = Self::continuing("");
+        lexer.src = src.as_bytes();
+        lexer.text = src;
+        lexer.doc_start = 0;
+        lexer
+    }
+
     /// Where this lexer has got to, to carry on later with [`Lexer::resume`]
     /// over the same text.
     pub(crate) fn checkpoint(&self) -> Checkpoint {

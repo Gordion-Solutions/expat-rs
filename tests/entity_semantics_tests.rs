@@ -176,3 +176,19 @@ fn parser_errors_report_real_positions() {
         other => panic!("expected undeclared entity, got {other:?}"),
     }
 }
+
+/// Text from `&#xFEFF;` at the start of replacement text is a character,
+/// not a byte order mark, whether the entity holds markup or not (as in
+/// libexpat).
+#[test]
+fn leading_feff_in_replacement_text_is_kept() {
+    let src = "<!DOCTYPE d [<!ENTITY a '&#xFEFF;x'><!ENTITY b '&#xFEFF;<i/>'>]><d>&a;&b;</d>";
+    let mut p = Parser::new(src);
+    let mut text = String::new();
+    while let Some(event) = p.next_event().unwrap() {
+        if let expat_rs::Event::Text(t) = event {
+            text.push_str(&t);
+        }
+    }
+    assert_eq!(text, "\u{FEFF}x\u{FEFF}");
+}

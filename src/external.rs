@@ -45,6 +45,39 @@ pub(crate) struct Context {
     pub(crate) open: Vec<String>,
 }
 
+/// What a [`EntityContext`] is made from, borrowed from the referring
+/// parser, so one is only built for a reference that needs it.
+pub(crate) struct ContextSource<'e> {
+    pub(crate) entities: &'e Arc<EntityTable>,
+    pub(crate) attlists: &'e Arc<AttlistTable>,
+    pub(crate) edition: Edition,
+    pub(crate) libexpat_leniency: bool,
+    pub(crate) entity_declared_wfc: bool,
+    pub(crate) expansion_limits: ExpansionLimits,
+    pub(crate) amplification: AmplificationLimits,
+    /// Entities being read around the referring parser's input.
+    pub(crate) open: &'e [String],
+}
+
+impl ContextSource<'_> {
+    /// The context for external entity `name`, with `open` the entities
+    /// being read where it is referred to (see [`Context::open`]).
+    pub(crate) fn context(&self, name: String, open: Vec<String>) -> EntityContext {
+        EntityContext(Box::new(Context {
+            name,
+            entities: Arc::clone(self.entities),
+            attlists: Arc::clone(self.attlists),
+            edition: self.edition,
+            libexpat_leniency: self.libexpat_leniency,
+            entity_declared_wfc: self.entity_declared_wfc,
+            expansion_limits: self.expansion_limits,
+            amplification: self.amplification,
+            namespaces: None,
+            open,
+        }))
+    }
+}
+
 impl EntityContext {
     /// The name of the entity referred to.
     pub fn name(&self) -> &str {

@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::chars::{is_name_char, Edition};
-use crate::external::{Context, EntityContext};
+use crate::external::{ContextSource, EntityContext};
 use crate::entities::{AmplificationLimits, AttDecl, AttlistTable, Dtd, DtdDecl, EntityDef, EntityTable, ExpansionLimits};
 use crate::error::{ErrorKind, Position, Result, XmlError};
 use crate::event::{normalize_newlines, Attribute, EntityRaw, Event, Located, Span};
@@ -149,6 +149,8 @@ pub(crate) struct State<'l> {
     frame_span: Span,
     frame_pos: Position,
     frame_bytes: usize,
+    /// The expander's event buffer, kept between steps for its capacity.
+    entity_events: Vec<(Event<'static>, EntityRaw)>,
 }
 
 impl<'l> State<'l> {
@@ -187,6 +189,7 @@ impl<'l> State<'l> {
             frame_span: Span { start: Position::start(), end: Position::start() },
             frame_pos: Position::start(),
             frame_bytes: 0,
+            entity_events: Vec::new(),
         }
     }
 
@@ -243,7 +246,18 @@ impl<'l> State<'l> {
     }
 
     fn expander(&mut self) -> Expander<'_, 'l> {
-        let external = self.external_refs.then(|| self.entity_context(String::new()));
+        // What a context for an external entity reported from here is made
+        // of (see `crate::external`); built only if one is.
+        let external = self.external_refs.then_some(ContextSource {
+            entities: &self.entities,
+            attlists: &self.attlists,
+            edition: self.edition,
+            libexpat_leniency: self.libexpat_leniency,
+            entity_declared_wfc: self.entity_declared_wfc,
+            expansion_limits: self.expansion_limits,
+            amplification: self.amplification,
+            open: &self.open_entities,
+        });
         let settings = ExpandSettings {
             limits: self.expansion_limits,
             edition: self.edition,
@@ -262,23 +276,6 @@ impl<'l> State<'l> {
             self.last_pos,
             external,
         )
-    }
-
-    /// The context a parser for external entity `name` needs from here
-    /// (namespace declarations are added on the way out, see `Namespaces`).
-    pub(crate) fn entity_context(&self, name: String) -> EntityContext {
-        EntityContext(Box::new(Context {
-            name,
-            entities: Arc::clone(&self.entities),
-            attlists: Arc::clone(&self.attlists),
-            edition: self.edition,
-            libexpat_leniency: self.libexpat_leniency,
-            entity_declared_wfc: self.entity_declared_wfc,
-            expansion_limits: self.expansion_limits,
-            amplification: self.amplification,
-            namespaces: None,
-            open: self.open_entities.clone(),
-        }))
     }
 
     /// Set up to parse the content of the external entity `context` is for.
@@ -334,14 +331,20 @@ impl<'l> State<'l> {
     /// events it produced and account for what it brought in.
     fn expand<'t>(&mut self, f: impl FnOnce(&mut Expander<'_, 'l>) -> Result<()>, out: &mut Out<'t>) -> Result<()> {
         let frames = std::mem::take(&mut self.frames);
+        let events = std::mem::take(&mut self.entity_events);
         let mut x = self.expander();
         x.frames = frames;
+        x.events = events;
         f(&mut x)?;
-        let (used, events, frames) = (x.expanded, std::mem::take(&mut x.events), std::mem::take(&mut x.frames));
+        let (used, mut events, frames) = (x.expanded, std::mem::take(&mut x.events), std::mem::take(&mut x.frames));
         self.frames = frames;
         self.charge(used - self.frame_bytes);
         self.frame_bytes = if self.frames.is_empty() { 0 } else { used };
-        events.into_iter().try_for_each(|(e, raw)| self.emit_from(e, raw, out))
+        for (e, raw) in events.drain(..) {
+            self.emit_from(e, raw, out)?;
+        }
+        self.entity_events = events;
+        Ok(())
     }
 
     /// Expand the open entities by one token, if any are open: drivers call
