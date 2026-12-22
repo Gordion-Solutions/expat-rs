@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Entity expansion is bounded as libexpat bounds it. There is no longer a
+  cap on the bytes expanded in the whole document: the 1 MiB cap, which
+  was documented as per reference but applied to the document, rejected
+  valid documents that libexpat accepts (a large document using entities
+  throughout). The amplification limit (`AmplificationLimits`) is now
+  checked as each entity is entered, not after a reference is expanded,
+  and stops billion-laughs and quadratic-blowup payloads early.
+  `ExpansionLimits::max_expanded_bytes` defaults to `usize::MAX` (no cap)
+  and, when set, applies per reference.
+- An entity in content is expanded as it is read, a token at a time, so
+  memory doesn't grow with the expansion. Events from an entity's
+  replacement text can now come before an error found later in that text,
+  as with errors in the document itself (and as in libexpat).
+
 ## 0.4.0 — 2026-12-21
 
 The internal subset is read, and reported, declaration by declaration, so

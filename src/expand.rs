@@ -16,16 +16,21 @@
 //!   No Recursion), and an undeclared entity is an error when the Entity
 //!   Declared WFC applies.
 //!
-//! Expansion is bounded by `ExpansionLimits` (depth and bytes) against
-//! billion-laughs and quadratic-blowup payloads.
+//! An entity in content is expanded a token at a time ([`Expander::step`]),
+//! as libexpat does, so what it expands to is never held in memory at once.
+//! Expansion is bounded against billion-laughs and quadratic-blowup
+//! payloads as libexpat bounds it: by the document's amplification factor
+//! ([`AmplificationLimits`]), checked as each entity is entered, and by
+//! nesting depth ([`ExpansionLimits`], which can also cap the bytes one
+//! reference brings in).
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::chars::{decode_char_ref, is_name_char, is_name_start_char, Edition};
-use crate::entities::{builtin_entity, AttlistTable, EntityDef, EntityTable, ExpansionLimits};
+use crate::entities::{builtin_entity, AmplificationLimits, AttlistTable, EntityDef, EntityTable, ExpansionLimits};
 use crate::error::{ErrorKind, Position, Result, XmlError};
-use crate::lexer::Lexer;
+use crate::lexer::{Checkpoint, Lexer};
 use crate::event::{normalize_newlines, Attribute, EntityRaw, Event};
 use crate::external::EntityContext;
 use crate::token::{Attr, Token};
@@ -49,6 +54,27 @@ pub(crate) struct ExpandSettings {
     pub entity_declared_wfc: bool,
     /// CDATA sections are reported in pieces (`Event::StartCData`, ...).
     pub cdata_pieces: bool,
+    /// libexpat's billion-laughs protection, applied as each entity is
+    /// entered, so a payload is stopped before it is expanded.
+    pub amplification: AmplificationLimits,
+    /// The document's bytes so far, and the bytes expanded from entities
+    /// before the reference being expanded: where the amplification check
+    /// starts from.
+    pub direct_bytes: u64,
+    pub expanded_before: usize,
+    /// Bytes the reference being expanded has brought in so far (it is
+    /// expanded over several steps).
+    pub expanded: usize,
+}
+
+/// An entity being expanded in content: its replacement text, how far it
+/// has been read, and the tags opened in it and not yet closed (they must
+/// close in the same entity, §4.3.2).
+pub(crate) struct Frame {
+    name: String,
+    text: Arc<str>,
+    at: Checkpoint,
+    open: Vec<String>,
 }
 
 pub(crate) struct Expander<'e, 'l> {
@@ -61,11 +87,16 @@ pub(crate) struct Expander<'e, 'l> {
     /// CDATA sections are reported in pieces (`Event::StartCData`, ...).
     pub cdata_pieces: bool,
     pub loader: Option<&'e mut ExternalLoader<'l>>,
+    amplification: AmplificationLimits,
+    direct_bytes: u64,
+    expanded_before: usize,
     /// Position of the reference being checked, for error reports.
     pub pos: Position,
-    /// Bytes of replacement text expanded so far.
+    /// Bytes of replacement text the reference has brought in so far.
     pub expanded: usize,
-    /// Entities currently being expanded, outermost first.
+    /// Entities open in content, outermost first: see [`Expander::step`].
+    pub frames: Vec<Frame>,
+    /// Entities being expanded in an attribute value, inside those.
     stack: Vec<String>,
     /// Events produced by expanding content entities, in document order,
     /// each with the replacement text it came from (`None` for the
@@ -89,15 +120,29 @@ impl<'e, 'l> Expander<'e, 'l> {
         pos: Position,
         external: Option<EntityContext>,
     ) -> Self {
-        let ExpandSettings { limits, edition, entity_declared_wfc, cdata_pieces } = settings;
+        let ExpandSettings {
+            limits, edition, entity_declared_wfc, cdata_pieces, amplification, direct_bytes, expanded_before, expanded,
+        } = settings;
         Self {
             table, attlists, limits, edition, entity_declared_wfc, cdata_pieces, loader, pos, external,
-            expanded: 0, stack: Vec::new(), events: Vec::new(), failed_ref: None,
+            amplification, direct_bytes, expanded_before, expanded,
+            frames: Vec::new(), stack: Vec::new(), events: Vec::new(), failed_ref: None,
         }
     }
 
     fn error(&self, kind: ErrorKind, reason: String) -> XmlError {
         XmlError::NotWellFormed { pos: self.pos, kind, reason }
+    }
+
+    /// An error in the replacement text of entity `name`, reported at the
+    /// reference.
+    fn in_entity(&self, name: &str, e: XmlError) -> XmlError {
+        self.error(e.kind(), format!("in replacement text of entity {name:?}: {e}"))
+    }
+
+    /// The names of the entities being expanded, outermost first.
+    fn open_names(&self) -> impl Iterator<Item = &String> {
+        self.frames.iter().map(|f| &f.name).chain(&self.stack)
     }
 
     /// Event attributes for a start tag of `element`: values normalised
@@ -220,6 +265,7 @@ impl<'e, 'l> Expander<'e, 'l> {
             Some(EntityDef::Internal(text)) => text,
         };
         self.enter(name, text.len())?;
+        self.stack.push(name.to_string());
         if text.contains('<') {
             return Err(self.error(ErrorKind::InvalidToken, format!("entity {name:?} puts '<' in an attribute value")));
         }
@@ -229,8 +275,9 @@ impl<'e, 'l> Expander<'e, 'l> {
         Ok(())
     }
 
-    /// Check an entity reference that appears in content, collecting the
-    /// events its replacement text produces into `self.events`. `raw` is the
+    /// Check an entity reference that appears in content. What it stands
+    /// for directly goes into `self.events`; an entity with replacement
+    /// text is opened, to be read by [`Expander::step`]. `raw` is the
     /// reference as written in the replacement text it is in, or `None` for
     /// a reference in the document.
     pub fn check_content_entity(&mut self, name: &str, raw: Option<&str>) -> Result<()> {
@@ -258,23 +305,21 @@ impl<'e, 'l> Expander<'e, 'l> {
                 match loaded {
                     Some(text) => {
                         // §2.11 applies to the entity's input text.
-                        let text = normalize_newlines(&text);
+                        let text: Arc<str> = Arc::from(normalize_newlines(&text).as_ref());
                         self.enter(name, text.len())?;
-                        self.check_content_text(name, &text, true)?;
-                        self.leave();
-                        Ok(())
+                        self.open(name, text, true)
                     }
                     None => match &self.external {
                         Some(document) => {
                             // Reported for the caller to read, unless that
                             // would read an entity from inside itself.
-                            if document.0.open.iter().chain(&self.stack).any(|open| open == name) {
+                            if document.0.open.iter().chain(self.open_names()).any(|open| open == name) {
                                 return Err(self.error(ErrorKind::RecursiveEntityRef, format!(
                                     "entity {name:?} refers to itself (No Recursion)")));
                             }
                             let mut context = document.clone();
                             context.0.name = name.to_string();
-                            context.0.open.extend(self.stack.iter().cloned());
+                            context.0.open.extend(self.open_names().cloned());
                             context.0.open.push(name.to_string());
                             self.events.push((Event::ExternalEntityRef {
                                 name: Cow::Owned(name.to_string()),
@@ -294,83 +339,97 @@ impl<'e, 'l> Expander<'e, 'l> {
             }
             Some(EntityDef::Internal(text)) => {
                 self.enter(name, text.len())?;
-                self.check_content_text(name, text, false)?;
-                self.leave();
-                Ok(())
+                self.open(name, Arc::clone(text), false)
             }
         }
     }
 
-    /// Replacement text must match `content` (§4.3.2): tokenise it on its
-    /// own, with its own tag stack, and recurse into references. Line
-    /// endings in `text` are already normalised, and any CR left in it came
-    /// from a character reference, so token text is used as is.
-    fn check_content_text(&mut self, name: &str, text: &str, external: bool) -> Result<()> {
-        let pos = self.pos;
-        let in_entity = |e: XmlError| XmlError::NotWellFormed {
-            pos,
-            kind: e.kind(),
-            reason: format!("in replacement text of entity {name:?}: {e}"),
-        };
-        let mut lexer = Lexer::new(text).with_edition(self.edition);
+    /// Open entity `name`, whose replacement text (or, if `external`, input
+    /// text after line-end normalisation) is `text`.
+    fn open(&mut self, name: &str, text: Arc<str>, external: bool) -> Result<()> {
+        let mut lexer = Lexer::new(&text).with_edition(self.edition);
         if external {
-            lexer.skip_text_decl().map_err(in_entity)?;
+            lexer.skip_text_decl().map_err(|e| self.in_entity(name, e))?;
         }
-        let mut open: Vec<&str> = Vec::new();
-        loop {
-            let start = lexer.position().byte_offset;
-            let Some(tok) = lexer.next_token().map_err(in_entity)? else { break };
-            let raw = &text[start..lexer.position().byte_offset];
-            let from: EntityRaw = Some(Arc::from(raw));
-            match tok {
-                Token::StartTag { name: tag, attributes } => {
-                    let attributes = self.tag_attributes(tag, &attributes)?;
-                    self.events.push((Event::StartElement { name: owned(tag), namespace: None, attributes }, from));
-                    open.push(tag);
+        let at = lexer.checkpoint();
+        self.frames.push(Frame { name: name.to_string(), text, at, open: Vec::new() });
+        Ok(())
+    }
+
+    /// Read one token of the innermost open entity, adding the events it
+    /// produces to `self.events`; `false` if no entity is open. Replacement
+    /// text must match `content` (§4.3.2): it is tokenised on its own, with
+    /// its own tags, and references in it are opened in turn. Line endings
+    /// in it are already normalised, and any CR left came from a character
+    /// reference, so token text is used as is.
+    pub fn step(&mut self) -> Result<bool> {
+        let Some(mut frame) = self.frames.pop() else { return Ok(false) };
+        let text = Arc::clone(&frame.text);
+        let mut lexer = Lexer::resume(&text, frame.at, self.edition);
+        let start = lexer.position().byte_offset;
+        let tok = lexer.next_token().map_err(|e| self.in_entity(&frame.name, e))?;
+        frame.at = lexer.checkpoint();
+        let Some(tok) = tok else {
+            // The entity is done; it closes what it opened.
+            return match frame.open.last() {
+                Some(tag) => Err(self.error(ErrorKind::AsyncEntity, format!(
+                    "element <{tag}> is not closed within entity {:?}", frame.name))),
+                None => Ok(true),
+            };
+        };
+        let raw = &text[start..lexer.position().byte_offset];
+        let from: EntityRaw = Some(Arc::from(raw));
+        match tok {
+            Token::StartTag { name: tag, attributes } => {
+                let attributes = self.tag_attributes(tag, &attributes)?;
+                self.events.push((Event::StartElement { name: owned(tag), namespace: None, attributes }, from));
+                frame.open.push(tag.to_string());
+            }
+            Token::EmptyTag { name: tag, attributes } => {
+                let attributes = self.tag_attributes(tag, &attributes)?;
+                self.events.push((Event::StartElement { name: owned(tag), namespace: None, attributes }, from.clone()));
+                self.events.push((Event::EndElement(owned(tag)), from));
+            }
+            Token::EndTag(tag) => match frame.open.pop() {
+                Some(start) if start == tag => self.events.push((Event::EndElement(owned(tag)), from)),
+                _ => return Err(self.error(ErrorKind::AsyncEntity, format!(
+                    "end tag </{tag}> in entity {:?} has no matching start tag in the same entity", frame.name))),
+            },
+            // Opened inside this one, so read before the rest of it.
+            Token::EntityRef(inner) => {
+                self.frames.push(frame);
+                self.check_content_entity(inner, Some(raw))?;
+                return Ok(true);
+            }
+            Token::CharRef(c) => self.events.push((Event::Text(Cow::Owned(c.to_string())), from)),
+            Token::Text(t) => self.events.push((Event::Text(owned(t)), from)),
+            // A section in replacement text is whole: as one piece,
+            // when they are asked for.
+            Token::CData(t) if self.cdata_pieces => {
+                self.events.push((Event::StartCData, Some(Arc::from("<![CDATA["))));
+                if !t.is_empty() {
+                    self.events.push((Event::CData(owned(t)), Some(Arc::from(t))));
                 }
-                Token::EmptyTag { name: tag, attributes } => {
-                    let attributes = self.tag_attributes(tag, &attributes)?;
-                    self.events.push((Event::StartElement { name: owned(tag), namespace: None, attributes }, from.clone()));
-                    self.events.push((Event::EndElement(owned(tag)), from));
-                }
-                Token::EndTag(tag) => match open.pop() {
-                    Some(start) if start == tag => self.events.push((Event::EndElement(owned(tag)), from)),
-                    _ => return Err(self.error(ErrorKind::AsyncEntity, format!(
-                        "end tag </{tag}> in entity {name:?} has no matching start tag in the same entity"))),
-                },
-                Token::EntityRef(inner) => self.check_content_entity(inner, Some(raw))?,
-                Token::CharRef(c) => self.events.push((Event::Text(Cow::Owned(c.to_string())), from)),
-                Token::Text(t) => self.events.push((Event::Text(owned(t)), from)),
-                // A section in replacement text is whole: as one piece,
-                // when they are asked for.
-                Token::CData(t) if self.cdata_pieces => {
-                    self.events.push((Event::StartCData, Some(Arc::from("<![CDATA["))));
-                    if !t.is_empty() {
-                        self.events.push((Event::CData(owned(t)), Some(Arc::from(t))));
-                    }
-                    self.events.push((Event::EndCData, Some(Arc::from("]]>"))));
-                }
-                Token::CData(t) => self.events.push((Event::CData(owned(t)), from)),
-                Token::CDataStart | Token::CDataText(_) | Token::CDataEnd => {
-                    unreachable!("replacement text is tokenised with whole CDATA sections")
-                }
-                Token::Comment(t) => self.events.push((Event::Comment(owned(t)), from)),
-                Token::ProcessingInstruction { target, body } => {
-                    self.events.push((Event::ProcessingInstruction { target: owned(target), body: owned(body) }, from));
-                }
-                Token::XmlDecl(_) => return Err(self.error(ErrorKind::MisplacedXmlPi, format!(
-                    "XML or text declaration not allowed in the replacement text of entity {name:?}"))),
-                Token::Doctype { .. } => return Err(self.error(ErrorKind::InvalidToken, format!(
-                    "DOCTYPE not allowed in the replacement text of entity {name:?}"))),
-                Token::SubsetDecl(_) | Token::SubsetWhitespace(_) | Token::DoctypeEnd => {
-                    unreachable!("a DOCTYPE in replacement text is an error at its start")
-                }
+                self.events.push((Event::EndCData, Some(Arc::from("]]>"))));
+            }
+            Token::CData(t) => self.events.push((Event::CData(owned(t)), from)),
+            Token::CDataStart | Token::CDataText(_) | Token::CDataEnd => {
+                unreachable!("replacement text is tokenised with whole CDATA sections")
+            }
+            Token::Comment(t) => self.events.push((Event::Comment(owned(t)), from)),
+            Token::ProcessingInstruction { target, body } => {
+                self.events.push((Event::ProcessingInstruction { target: owned(target), body: owned(body) }, from));
+            }
+            Token::XmlDecl(_) => return Err(self.error(ErrorKind::MisplacedXmlPi, format!(
+                "XML or text declaration not allowed in the replacement text of entity {:?}", frame.name))),
+            Token::Doctype { .. } => return Err(self.error(ErrorKind::InvalidToken, format!(
+                "DOCTYPE not allowed in the replacement text of entity {:?}", frame.name))),
+            Token::SubsetDecl(_) | Token::SubsetWhitespace(_) | Token::DoctypeEnd => {
+                unreachable!("a DOCTYPE in replacement text is an error at its start")
             }
         }
-        if let Some(tag) = open.last() {
-            return Err(self.error(ErrorKind::AsyncEntity, format!("element <{tag}> is not closed within entity {name:?}")));
-        }
-        Ok(())
+        self.frames.push(frame);
+        Ok(true)
     }
 
     /// Event attributes for a start tag inside an entity, owned.
@@ -389,13 +448,14 @@ impl<'e, 'l> Expander<'e, 'l> {
         }
     }
 
-    /// Push `name` onto the expansion stack, enforcing No Recursion and the
-    /// depth and byte limits.
+    /// Account for entering entity `name`, of `len` bytes, enforcing No
+    /// Recursion, the depth and byte limits, and the document's
+    /// amplification limit.
     fn enter(&mut self, name: &str, len: usize) -> Result<()> {
-        if self.stack.iter().any(|n| n == name) {
+        if self.open_names().any(|n| n == name) {
             return Err(self.error(ErrorKind::RecursiveEntityRef, format!("entity {name:?} refers to itself (No Recursion)")));
         }
-        if self.stack.len() >= self.limits.max_depth {
+        if self.frames.len() + self.stack.len() >= self.limits.max_depth {
             return Err(self.error(ErrorKind::AmplificationLimitBreach, format!(
                 "entity expansion of {name:?} exceeded the maximum nesting depth — \
                  possible billion-laughs / quadratic-blowup payload")));
@@ -403,10 +463,13 @@ impl<'e, 'l> Expander<'e, 'l> {
         self.expanded = self.expanded.saturating_add(len);
         if self.expanded > self.limits.max_expanded_bytes {
             return Err(self.error(ErrorKind::AmplificationLimitBreach, format!(
-                "entity expansion exceeded {} bytes — possible billion-laughs / \
-                 quadratic-blowup payload", self.limits.max_expanded_bytes)));
+                "entity expansion exceeded {} bytes (ExpansionLimits::max_expanded_bytes)",
+                self.limits.max_expanded_bytes)));
         }
-        self.stack.push(name.to_string());
+        let expanded = self.expanded_before.saturating_add(self.expanded);
+        if let Some(factor) = self.amplification.breached(self.direct_bytes, expanded) {
+            return Err(self.error(ErrorKind::AmplificationLimitBreach, self.amplification.message(factor)));
+        }
         Ok(())
     }
 

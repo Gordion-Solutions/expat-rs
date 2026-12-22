@@ -52,6 +52,14 @@ pub struct Lexer<'a> {
     starts_after_cr: bool,
 }
 
+/// A lexer's place in its text: see [`Lexer::checkpoint`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Checkpoint {
+    pos: Position,
+    first_invalid: Option<(usize, char)>,
+    doc_start: usize,
+}
+
 impl<'a> Lexer<'a> {
     /// A lexer over a whole document. A leading byte order mark is skipped.
     pub fn new(src: &'a str) -> Self {
@@ -73,6 +81,26 @@ impl<'a> Lexer<'a> {
             in_cdata: false,
             starts_after_cr: false,
         }
+    }
+
+    /// Where this lexer has got to, to carry on later with [`Lexer::resume`]
+    /// over the same text.
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint { pos: self.pos, first_invalid: self.first_invalid, doc_start: self.doc_start }
+    }
+
+    /// A lexer over `src` carrying on from `at`, taken from a lexer over
+    /// the same text with the same options, other than `edition`, at their
+    /// defaults. The text isn't scanned again.
+    pub(crate) fn resume(src: &'a str, at: Checkpoint, edition: Edition) -> Self {
+        let mut lexer = Self::continuing("");
+        lexer.src = src.as_bytes();
+        lexer.text = src;
+        lexer.pos = at.pos;
+        lexer.first_invalid = at.first_invalid;
+        lexer.doc_start = at.doc_start;
+        lexer.edition = edition;
+        lexer
     }
 
     /// A lexer over text that continues a document already partly

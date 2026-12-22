@@ -32,28 +32,42 @@ fn billion_laughs_classic_rejected() {
     let mut p = Parser::new(payload);
     let err = drain(&mut p).expect_err("billion-laughs payload must be rejected");
     let msg = format!("{err}");
-    assert!(msg.contains("billion-laughs") || msg.contains("budget") || msg.contains("depth"),
+    assert!(msg.contains("amplification") || msg.contains("depth"),
         "error message should explain why ({msg:?})");
 }
 
-/// Quadratic blowup: linear-size payload (no exponential nesting) but the
-/// parser would do quadratic work. Often used to bypass naïve depth-only caps.
+/// Quadratic blowup: linear-size payload (no exponential nesting), many
+/// references to one large entity. Often used to bypass naïve depth-only
+/// caps. Rejected by the amplification limit, as libexpat rejects it.
 #[test]
 fn quadratic_blowup_rejected() {
-    let mut payload = String::from(r#"<?xml version="1.0"?>
+    let mut payload = format!(r#"<?xml version="1.0"?>
 <!DOCTYPE bomb [
-  <!ENTITY a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+  <!ENTITY a "{}">
 ]>
-<bomb>"#);
-    // 100,000 references to &a; — 10^5 × 100 chars = 10 MB total expansion
+<bomb>"#, "a".repeat(1000));
+    // 100,000 references to &a; (300 KB): 10^5 × 1,000 chars = 100 MB, an
+    // amplification factor of over 300.
     for _ in 0..100_000 { payload.push_str("&a;"); }
     payload.push_str("</bomb>");
 
     let mut p = Parser::new(&payload);
     let err = drain(&mut p).expect_err("quadratic-blowup payload must be rejected");
-    // The error happens on one of the first ~few thousand &a; references —
-    // the budget is exhausted long before all 100k are processed.
-    let _ = err;
+    assert!(err.to_string().contains("amplification"), "{err}");
+    // Stopped once 8 MiB has been expanded (the activation threshold), a
+    // few thousand references in, not after all 100 MB.
+    assert!(err.position().byte_offset < 40_000, "{err}");
+}
+
+/// A large document using an entity throughout, within the amplification
+/// limit, parses: there is no cap on the bytes expanded in all, as in
+/// libexpat.
+#[test]
+fn many_references_within_amplification_limit_accepted() {
+    let mut payload = String::from(r#"<!DOCTYPE d [<!ENTITY e "some replacement text">]><d>"#);
+    for _ in 0..100_000 { payload.push_str("<i>&e;</i>"); }
+    payload.push_str("</d>");
+    drain(&mut Parser::new(&payload)).expect("2.1 MiB expanded from 1 MB is within the limits");
 }
 
 /// Self-referential entity → infinite recursion if depth check missing.

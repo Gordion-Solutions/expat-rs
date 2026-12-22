@@ -553,11 +553,18 @@ impl<'l> StreamParser<'l> {
                     self.state.cr_before_token = self.cr_before(start.byte_offset);
                     self.state.direct_bytes = end.rebase(base).byte_offset as u64;
                     self.state.handle(tok, dtd, &mut out).map_err(|e| e.rebase(base))?;
-                    for (event, span, entity_raw) in out.drain(..) {
-                        let input_start = self.input_at(span.start.byte_offset);
-                        let raw = self.buf.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
-                        let span = Span { start: span.start.rebase(base), end: span.end.rebase(base) };
-                        handler(Located { event, span, raw, input_start, entity_raw });
+                    // An entity reference's replacement text is delivered
+                    // as it is read.
+                    loop {
+                        for (event, span, entity_raw) in out.drain(..) {
+                            let input_start = self.input_at(span.start.byte_offset);
+                            let raw = self.buf.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
+                            let span = Span { start: span.start.rebase(base), end: span.end.rebase(base) };
+                            handler(Located { event, span, raw, input_start, entity_raw });
+                        }
+                        if !self.state.step_entity(&mut out).map_err(|e| e.rebase(base))? {
+                            break;
+                        }
                     }
                     consumed = Some(end);
                     if let Some((cr_start, cr_end)) = lone_cr {
