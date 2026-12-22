@@ -14,7 +14,7 @@ categories = ["parser-implementations"]
 exclude = [".github/", "bench/", "capi/", "expat-capi/", "python/", "Android.bp"]
 
 [dependencies]
-thiserror = "1.0"
+thiserror = "2.0"
 
 [[bin]]
 name = "xmlwf"
