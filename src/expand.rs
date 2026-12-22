@@ -32,7 +32,7 @@ use crate::entities::{builtin_entity, AmplificationLimits, AttlistTable, EntityD
 use crate::error::{ErrorKind, Position, Result, XmlError};
 use crate::lexer::{Checkpoint, Lexer};
 use crate::event::{normalize_newlines, Attribute, EntityRaw, Event};
-use crate::external::EntityContext;
+use crate::external::ContextSource;
 use crate::token::{Attr, Token};
 
 fn owned(s: &str) -> Cow<'static, str> {
@@ -104,7 +104,7 @@ pub(crate) struct Expander<'e, 'l> {
     pub events: Vec<(Event<'static>, EntityRaw)>,
     /// When external entity references are reported for the caller to read
     /// (see `crate::external`): the document's part of their context.
-    external: Option<EntityContext>,
+    external: Option<ContextSource<'e>>,
     /// While normalising an attribute value: which of its references
     /// (0 = the first `&`) is being processed, and whether it is a
     /// character reference, so an error can be placed.
@@ -118,7 +118,7 @@ impl<'e, 'l> Expander<'e, 'l> {
         settings: ExpandSettings,
         loader: Option<&'e mut ExternalLoader<'l>>,
         pos: Position,
-        external: Option<EntityContext>,
+        external: Option<ContextSource<'e>>,
     ) -> Self {
         let ExpandSettings {
             limits, edition, entity_declared_wfc, cdata_pieces, amplification, direct_bytes, expanded_before, expanded,
@@ -155,7 +155,7 @@ impl<'e, 'l> Expander<'e, 'l> {
     pub fn attributes<'x>(&mut self, element: &str, attrs: &[Attr<'x>], in_entity: bool) -> Result<Vec<Attribute<'x>>> {
         crate::parser::check_unique_attrs(attrs, in_entity.then_some(self.pos))?;
         let declared = self.attlists.get(element);
-        let mut out = Vec::with_capacity(attrs.len());
+        let mut out = Vec::with_capacity(attrs.len() + declared.map_or(0, |d| d.decls.len()));
         for a in attrs {
             let cdata = declared.and_then(|d| d.get(a.name)).is_none_or(|d| d.cdata);
             self.failed_ref = None;
@@ -176,10 +176,17 @@ impl<'e, 'l> Expander<'e, 'l> {
             out.push(Attribute { name: Cow::Borrowed(a.name), namespace: None, value, specified: true });
         }
         if let Some(declared) = declared {
-            let specified: std::collections::HashSet<&str> = attrs.iter().map(|a| a.name).collect();
+            // Hashed only for tags with many attributes, so a tag costs
+            // linear time either way.
+            let specified: Option<std::collections::HashSet<&str>> =
+                (attrs.len() > 8).then(|| attrs.iter().map(|a| a.name).collect());
+            let is_specified = |name: &str| match &specified {
+                Some(set) => set.contains(name),
+                None => attrs.iter().any(|a| a.name == name),
+            };
             for d in &declared.decls {
                 if let Some(default) = &d.default {
-                    if !specified.contains(d.name.as_str()) {
+                    if !is_specified(d.name.as_str()) {
                         out.push(Attribute {
                             name: Cow::Owned(d.name.clone()),
                             namespace: None,
@@ -313,14 +320,14 @@ impl<'e, 'l> Expander<'e, 'l> {
                         Some(document) => {
                             // Reported for the caller to read, unless that
                             // would read an entity from inside itself.
-                            if document.0.open.iter().chain(self.open_names()).any(|open| open == name) {
+                            if document.open.iter().chain(self.open_names()).any(|open| open == name) {
                                 return Err(self.error(ErrorKind::RecursiveEntityRef, format!(
                                     "entity {name:?} refers to itself (No Recursion)")));
                             }
-                            let mut context = document.clone();
-                            context.0.name = name.to_string();
-                            context.0.open.extend(self.open_names().cloned());
-                            context.0.open.push(name.to_string());
+                            let mut open = document.open.to_vec();
+                            open.extend(self.open_names().cloned());
+                            open.push(name.to_string());
+                            let context = document.context(name.to_string(), open);
                             self.events.push((Event::ExternalEntityRef {
                                 name: Cow::Owned(name.to_string()),
                                 system_id: Cow::Owned(system_id.clone()),
@@ -339,6 +346,13 @@ impl<'e, 'l> Expander<'e, 'l> {
             }
             Some(EntityDef::Internal(text)) => {
                 self.enter(name, text.len())?;
+                if is_plain_text(text) {
+                    // Nothing in it to tokenise: it is one piece of text.
+                    if !text.is_empty() {
+                        self.events.push((Event::Text(owned(text)), Some(Arc::clone(text))));
+                    }
+                    return Ok(());
+                }
                 self.open(name, Arc::clone(text), false)
             }
         }
@@ -347,7 +361,8 @@ impl<'e, 'l> Expander<'e, 'l> {
     /// Open entity `name`, whose replacement text (or, if `external`, input
     /// text after line-end normalisation) is `text`.
     fn open(&mut self, name: &str, text: Arc<str>, external: bool) -> Result<()> {
-        let mut lexer = Lexer::new(&text).with_edition(self.edition);
+        let lexer = if external { Lexer::new(&text) } else { Lexer::new_checked(&text) };
+        let mut lexer = lexer.with_edition(self.edition);
         if external {
             lexer.skip_text_decl().map_err(|e| self.in_entity(name, e))?;
         }
@@ -378,7 +393,8 @@ impl<'e, 'l> Expander<'e, 'l> {
             };
         };
         let raw = &text[start..lexer.position().byte_offset];
-        let from: EntityRaw = Some(Arc::from(raw));
+        // Often one token is the whole text (a short entity): share it.
+        let from: EntityRaw = Some(if raw.len() == text.len() { Arc::clone(&text) } else { Arc::from(raw) });
         match tok {
             Token::StartTag { name: tag, attributes } => {
                 let attributes = self.tag_attributes(tag, &attributes)?;
@@ -476,6 +492,20 @@ impl<'e, 'l> Expander<'e, 'l> {
     fn leave(&mut self) {
         self.stack.pop();
     }
+}
+
+/// Replacement text with no markup, references or `]]>` in it: in content
+/// it is all one text token, so it needn't be tokenised.
+fn is_plain_text(text: &str) -> bool {
+    let plain = !text.contains(['<', '&']) && !text.contains("]]>");
+    #[cfg(debug_assertions)]
+    if plain && !text.is_empty() {
+        let mut lexer = Lexer::new_checked(text);
+        let tokens = (lexer.next_token(), lexer.next_token());
+        assert!(matches!(tokens, (Ok(Some(Token::Text(t))), Ok(None)) if t.len() == text.len()),
+            "plain replacement text {text:?} is not one text token: {tokens:?}");
+    }
+    plain
 }
 
 /// §2.3 [Production 5]: Name, under `edition`. Replacement text can contain
