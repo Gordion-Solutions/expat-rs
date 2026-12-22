@@ -52,6 +52,18 @@ pub struct Lexer<'a> {
     starts_after_cr: bool,
 }
 
+/// ASCII characters allowed in a name after the first (the same in both
+/// editions; see `is_name_char`).
+const ASCII_NAME_CHAR: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut b = 0;
+    while b < 128 {
+        table[b] = matches!(b as u8, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':' | b'-' | b'.');
+        b += 1;
+    }
+    table
+};
+
 /// A lexer's place in its text: see [`Lexer::checkpoint`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Checkpoint {
@@ -393,9 +405,28 @@ impl<'a> Lexer<'a> {
             }),
             None           => return Err(XmlError::UnexpectedEof { pos: self.pos, context: "Name" }),
         }
-        while let Some((c, len)) = self.current_char() {
-            if is_name_char(c, self.edition) { self.bump_char(len); } else { break; }
+        // The rest in one pass: ASCII by table, anything else decoded. A
+        // name holds no line ends, so only the column moves.
+        let mut end = self.pos.byte_offset;
+        let mut chars = 0;
+        loop {
+            match self.src.get(end) {
+                Some(&b) if b.is_ascii() => {
+                    if !ASCII_NAME_CHAR[usize::from(b)] {
+                        break;
+                    }
+                    end += 1;
+                }
+                Some(_) => match self.char_at(end) {
+                    Some((c, len)) if is_name_char(c, self.edition) => end += len,
+                    _ => break,
+                },
+                None => break,
+            }
+            chars += 1;
         }
+        self.pos.column += chars;
+        self.pos.byte_offset = end;
         Ok(self.slice(start))
     }
 
@@ -962,4 +993,16 @@ pub(crate) fn dtd_token_boundary(s: &str) -> usize {
         rest = &rest[len..];
     }
     boundary
+}
+
+#[cfg(test)]
+mod name_table_tests {
+    #[test]
+    fn ascii_name_table_matches_is_name_char() {
+        for b in 0..128u8 {
+            for edition in [crate::chars::Edition::Fourth, crate::chars::Edition::Fifth] {
+                assert_eq!(super::ASCII_NAME_CHAR[usize::from(b)], crate::chars::is_name_char(b as char, edition), "{b}");
+            }
+        }
+    }
 }

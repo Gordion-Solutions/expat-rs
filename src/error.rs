@@ -25,23 +25,17 @@ pub(crate) fn line_breaks(after_cr: bool, run: &[u8]) -> (u32, usize) {
 
 /// Whether `run` holds a `\n` or `\r`, eight bytes at a time.
 fn has_line_end(run: &[u8]) -> bool {
-    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
-    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
-    // Non-zero if any byte of `v` is zero.
-    let zero_byte = |v: u64| v.wrapping_sub(ONES) & !v & HIGHS;
-    let mut chunks = run.chunks_exact(8);
-    for chunk in &mut chunks {
-        let v = u64::from_ne_bytes(chunk.try_into().expect("eight bytes"));
-        if zero_byte(v ^ (ONES * u64::from(b'\n'))) | zero_byte(v ^ (ONES * u64::from(b'\r'))) != 0 {
-            return true;
-        }
-    }
-    chunks.remainder().iter().any(|&b| b == b'\n' || b == b'\r')
+    use crate::swar::has_byte;
+    let (mut words, rest) = crate::swar::words(run);
+    words.any(|v| has_byte(v, b'\n') | has_byte(v, b'\r') != 0) || rest.iter().any(|&b| b == b'\n' || b == b'\r')
 }
 
 /// Characters in UTF-8 `bytes` (bytes that aren't continuation bytes).
 fn chars(bytes: &[u8]) -> u32 {
-    bytes.iter().filter(|&&b| b & 0xC0 != 0x80).count() as u32
+    let (words, rest) = crate::swar::words(bytes);
+    let continuation: u32 = words.map(crate::swar::continuation_bytes).sum();
+    let continuation = continuation + rest.iter().filter(|&&b| b & 0xC0 == 0x80).count() as u32;
+    bytes.len() as u32 - continuation
 }
 
 /// Position in the input — line and column are 1-based, byte offset 0-based,

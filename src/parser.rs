@@ -783,20 +783,26 @@ impl<'a> Parser<'a> {
 
     /// Produce the next event, or `Ok(None)` at end of well-formed input.
     pub fn next_event(&mut self) -> Result<Option<Event<'a>>> {
-        Ok(self.next_located()?.map(|l| l.event))
+        self.fill()?;
+        Ok(self.out.pop_front().map(|(event, _, _)| event))
     }
 
     /// Like [`next_event`](Self::next_event), with the event's [`Span`]
     /// and the source text it came from.
     pub fn next_located(&mut self) -> Result<Option<Located<'a>>> {
+        self.fill()?;
+        Ok(self.out.pop_front().map(|(event, span, entity_raw)| {
+            let raw = self.src.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
+            // The input is the text itself.
+            Located { event, span, raw, input_start: span.start.byte_offset, entity_raw }
+        }))
+    }
+
+    /// Parse until an event is ready in `out`, or the input is done.
+    fn fill(&mut self) -> Result<()> {
         loop {
-            if let Some((event, span, entity_raw)) = self.out.pop_front() {
-                let raw = self.src.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
-                // The input is the text itself.
-                return Ok(Some(Located { event, span, raw, input_start: span.start.byte_offset, entity_raw }));
-            }
-            if self.done {
-                return Ok(None);
+            if !self.out.is_empty() || self.done {
+                return Ok(());
             }
             if self.state.step_entity(&mut self.out)? {
                 continue;
