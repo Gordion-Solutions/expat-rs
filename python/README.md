@@ -59,7 +59,7 @@ yet, and no `XML_CONTEXT_BYTES`, since no input context is kept
 (`GetInputContext()` returns None).
 
 Each release says which expat-rs it is built on: 0.1.1 embeds expat-rs
-0.4.0.
+0.4.1.
 
 
 ## Threads
