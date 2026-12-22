@@ -10,7 +10,7 @@ memory-safety bugs.
 
 Project page: <https://gordionsolutions.co.uk/software/#expat-rs>
 
-> **Status:** released, 0.4.0 on
+> **Status:** released, 0.4.1 on
 > [crates.io](https://crates.io/crates/expat-rs); in active development.
 > Shipped: well-formedness checking, DOCTYPE /
 > internal-subset handling, entity expansion with billion-laughs /

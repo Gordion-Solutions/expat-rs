@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 — unreleased
 
 ### Changed
 - Entity expansion is bounded as libexpat bounds it. There is no longer a
