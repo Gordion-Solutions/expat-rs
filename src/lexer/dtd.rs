@@ -399,7 +399,7 @@ impl<'a> Lexer<'a> {
         let def = if matches!(self.current(), Some(b'"' | b'\'')) {
             // §2.11 line-end normalisation happens before character
             // references are expanded, so a CR from &#13; survives.
-            EntityDef::Internal(expand_char_refs(&normalize_newlines(self.scan_entity_value()?)))
+            EntityDef::Internal(expand_char_refs(&normalize_newlines(self.scan_entity_value()?)).into())
         } else {
             let (public_id, system_id) = self.scan_external_id(false)?;
             let mut unparsed = false;
