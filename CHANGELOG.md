@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased (0.5.0)
+
+Positions are found when asked for: the parser tracks only byte offsets
+as it goes, and works out line and column for an event or an error from
+them, so a caller that doesn't ask doesn't pay for them.
+
+### Changed (breaking)
+- `Span` holds byte offsets (`start`, `end`: `usize`), not `Position`s.
+  For line and column, `Located::start_position` and
+  `Located::end_position`, or `Located::positions` for other offsets
+  while the event is handled.
+- `Parser::next_located` returns a `Located` that borrows the parser
+  (its event and text still borrow only the document).
+- `Lexer::position` takes `&mut self`.
+
+### Added
+- `Positions`, from `Located::positions`: line and column for byte
+  offsets in the document while an event is handled.
+
 ## 0.4.1 — 2026-12-22
 
 ### Changed

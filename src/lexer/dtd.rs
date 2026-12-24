@@ -596,7 +596,6 @@ impl<'a> Lexer<'a> {
     /// Advance past `n` ASCII bytes already matched by the caller.
     fn advance_ascii(&mut self, n: usize) {
         self.pos.byte_offset += n;
-        self.pos.column += n as u32;
     }
 
     /// Whether a keyword (not a prefix of a longer name) starts here.

@@ -136,6 +136,7 @@ mod event;
 mod expand;
 mod external;
 mod lexer;
+mod lines;
 mod namespaces;
 mod parser;
 mod stream;
@@ -147,7 +148,7 @@ pub use encoding::{decode, EncodingMap, MapEntry, SequenceConverter, StreamDecod
 pub use entities::{AmplificationLimits, ExpansionLimits};
 pub use error::{ErrorKind, Position, Result, XmlError};
 pub use external::EntityContext;
-pub use event::{local_name, Attribute, ContentKind, ContentModel, ContentNode, Event, Located, Quantifier, Span};
+pub use event::{local_name, Attribute, ContentKind, ContentModel, ContentNode, Event, Located, Positions, Quantifier, Span};
 pub use lexer::Lexer;
 pub use parser::Parser;
 pub use stream::StreamParser;

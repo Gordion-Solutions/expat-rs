@@ -5,22 +5,33 @@ use thiserror::Error;
 /// Line breaks in `run` (`\n`, `\r\n` and a lone `\r` each count once),
 /// and the offset just after the last one (0 if none). `after_cr`: the byte
 /// before `run` was `\r`, so a leading `\n` completes that break.
+///
+/// Counted, not walked byte by byte: a long run (the text before an
+/// offset whose position is asked for) costs a fraction of a step a byte.
 pub(crate) fn line_breaks(after_cr: bool, run: &[u8]) -> (u32, usize) {
-    let mut n = 0;
-    let mut line_start = 0;
-    let mut prev_cr = after_cr;
-    for (i, &b) in run.iter().enumerate() {
+    use crate::swar::eq_mask;
+    let Some(last) = run.iter().rposition(|&b| b == b'\n' || b == b'\r') else { return (0, 0) };
+    let (mut breaks, mut prev_cr) = (0, after_cr);
+    // Little-endian words: each byte's next is the one above it.
+    let mut chunks = run[..=last].chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes(c.try_into().expect("eight bytes"));
+        let (lf, cr) = (eq_mask(v, b'\n'), eq_mask(v, b'\r'));
+        // A `\n` after a `\r` (in this word, or ending the last) completes
+        // that break.
+        let joined = lf & ((cr << 8) | (u64::from(prev_cr) << 7));
+        breaks += (lf | cr).count_ones() - joined.count_ones();
+        prev_cr = cr >> 63 != 0;
+    }
+    for &b in chunks.remainder() {
         match b {
-            b'\n' if prev_cr => line_start = i + 1,
-            b'\n' | b'\r' => {
-                n += 1;
-                line_start = i + 1;
-            }
+            b'\n' if prev_cr => {}
+            b'\n' | b'\r' => breaks += 1,
             _ => {}
         }
         prev_cr = b == b'\r';
     }
-    (n, line_start)
+    (breaks, last + 1)
 }
 
 /// Whether `run` holds a `\n` or `\r`, eight bytes at a time.
@@ -81,16 +92,6 @@ impl Position {
         }
         self.byte_offset += run.len();
         self
-    }
-
-    /// This position, measured within text that itself starts at `base`,
-    /// expressed relative to the whole input.
-    pub(crate) fn rebase(self, base: Position) -> Position {
-        Position {
-            line: base.line + self.line - 1,
-            column: if self.line == 1 { base.column + self.column - 1 } else { self.column },
-            byte_offset: base.byte_offset + self.byte_offset,
-        }
     }
 }
 
@@ -261,14 +262,16 @@ impl XmlError {
         }
     }
 
-    /// The same error with its position rebased (see `Position::rebase`).
-    pub(crate) fn rebase(mut self, base: Position) -> XmlError {
+    /// The same error with its line and column found from its byte offset
+    /// in the text `lines` is for (positions are tracked as offsets only,
+    /// see [`crate::lines`]).
+    pub(crate) fn resolve(mut self, lines: &crate::lines::LineMap<'_>) -> XmlError {
         match &mut self {
             XmlError::NotWellFormed { pos, .. }
             | XmlError::UnexpectedEof { pos, .. }
             | XmlError::InvalidChar { pos, .. }
             | XmlError::Encoding { pos, .. }
-            | XmlError::ExternalEntity { pos, .. } => *pos = pos.rebase(base),
+            | XmlError::ExternalEntity { pos, .. } => *pos = lines.at(pos.byte_offset),
         }
         self
     }
@@ -280,6 +283,38 @@ pub type Result<T> = std::result::Result<T, XmlError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `line_breaks` byte by byte, as it was first written.
+    fn line_breaks_walked(after_cr: bool, run: &[u8]) -> (u32, usize) {
+        let (mut n, mut line_start, mut prev_cr) = (0, 0, after_cr);
+        for (i, &b) in run.iter().enumerate() {
+            match b {
+                b'\n' if prev_cr => line_start = i + 1,
+                b'\n' | b'\r' => {
+                    n += 1;
+                    line_start = i + 1;
+                }
+                _ => {}
+            }
+            prev_cr = b == b'\r';
+        }
+        (n, line_start)
+    }
+
+    #[test]
+    fn line_breaks_counts_as_walking_does() {
+        // Every string of up to 10 bytes from these (past a word's eight),
+        // either way after a `\r`.
+        let alphabet = [b'a', b'\n', b'\r', 0xC3];
+        for len in 0..=10u32 {
+            for mut code in 0..4usize.pow(len) {
+                let run: Vec<u8> = (0..len).map(|_| { let b = alphabet[code % 4]; code /= 4; b }).collect();
+                for after_cr in [false, true] {
+                    assert_eq!(line_breaks(after_cr, &run), line_breaks_walked(after_cr, &run), "{run:?} {after_cr}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn has_line_end_finds_line_ends_anywhere() {

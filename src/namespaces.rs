@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::chars::{is_name_char, is_name_start_char, Edition};
 use crate::error::{ErrorKind, Position, Result, XmlError};
-use crate::event::{Attribute, EntityRaw, Event, Span};
+use crate::event::{Attribute, EntityRaw, Event, TokenSpan};
 use crate::parser::Out;
 
 pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -106,7 +106,7 @@ impl Namespaces {
     pub fn process<'a>(
         &mut self,
         event: Event<'a>,
-        span: Span,
+        span: TokenSpan,
         entity_raw: EntityRaw,
         pos: Position,
         out: &mut Out<'a>,
@@ -152,7 +152,7 @@ impl Namespaces {
         &mut self,
         name: Cow<'a, str>,
         attributes: Vec<Attribute<'a>>,
-        span: Span,
+        span: TokenSpan,
         entity_raw: EntityRaw,
         pos: Position,
         out: &mut Out<'a>,

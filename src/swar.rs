@@ -17,6 +17,17 @@ pub(crate) fn has_byte(v: u64, b: u8) -> u64 {
     x.wrapping_sub(ONES) & !x & HIGHS
 }
 
+/// The top bit of each byte of `v` that is `b`, and no other bits: exact,
+/// so the bits can be counted (unlike `has_byte`'s, which may also mark a
+/// byte after a match).
+pub(crate) fn eq_mask(v: u64, b: u8) -> u64 {
+    const LOWS: u64 = !HIGHS;
+    let x = v ^ (ONES * u64::from(b));
+    // A byte of `x` is zero exactly when adding 0x7F to its low seven bits
+    // doesn't reach its top bit and that bit is clear too.
+    !(((x & LOWS) + LOWS) | x) & HIGHS
+}
+
 /// Non-zero if any byte of `v` is less than `n` (at most 128).
 pub(crate) fn has_less(v: u64, n: u8) -> u64 {
     v.wrapping_sub(ONES * u64::from(n)) & !v & HIGHS
@@ -48,6 +59,9 @@ mod tests {
                     let v = word(bytes);
                     for target in [b'\n', b'\r', 0xEF] {
                         assert_eq!(has_byte(v, target) != 0, bytes.contains(&target), "{bytes:?} {target}");
+                        let lanes: Vec<u8> = (0..8).map(|i| bytes[i] == target).map(u8::from).collect();
+                        let mask = u64::from_ne_bytes(std::array::from_fn(|i| lanes[i] << 7));
+                        assert_eq!(eq_mask(v, target), mask, "{bytes:?} {target}");
                     }
                     assert_eq!(has_less(v, 0x20) != 0, bytes.iter().any(|&x| x < 0x20), "{bytes:?}");
                     let cont = bytes.iter().filter(|&&x| x & 0xC0 == 0x80).count() as u32;

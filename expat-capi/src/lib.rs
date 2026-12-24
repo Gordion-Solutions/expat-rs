@@ -34,7 +34,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use expat_rs::{
-    AmplificationLimits, ContentKind, ContentModel, Edition, EncodingMap, EntityContext, ErrorKind, Event, Located, MapEntry, Position, Quantifier, Span,
+    AmplificationLimits, ContentKind, ContentModel, Edition, EncodingMap, EntityContext, ErrorKind, Event, Located, MapEntry, Position, Positions, Quantifier, Span,
     StreamParser, XmlError,
 };
 // Public for Rust callers in the same build (the Python package).
@@ -254,8 +254,11 @@ pub struct Shim {
     status: Cell<Status>,
     error: Cell<XML_Error>,
     /// Position reported by `XML_GetCurrent*`: the start of the event being
-    /// delivered, the error, or the end of what has been parsed.
+    /// delivered, the error, or the end of what has been parsed. While an
+    /// event is delivered, known by its byte offset only (see `at_offset`).
     pos: Cell<Position>,
+    /// Line and column for the event being delivered, while it is.
+    positions: Cell<Option<Positions<'static>>>,
     /// `pos` and `token_end` in input bytes (before decoding), for
     /// `XML_GetCurrentByteIndex` and `XML_GetCurrentByteCount`.
     input_pos: Cell<usize>,
@@ -401,6 +404,7 @@ impl Shim {
             status: Cell::new(Status::NotStarted),
             error: Cell::new(XML_ERROR_NONE),
             pos: Cell::new(Position::start()),
+            positions: Cell::new(None),
             specified_atts: Cell::new(0),
             input_pos: Cell::new(0),
             input_end: Cell::new(0),
@@ -546,22 +550,18 @@ impl Shim {
         let parser = core.get_or_insert_with(|| self.make_parser());
         self.status.set(Status::Parsing);
         let mut deliver = |l: Located<'_>| {
-            if !self.stop_requested.get() {
-                self.dispatch(l);
-            } else if self.stop_in_empty_tag.get()
-                && matches!(l.event, Event::EndElement(_))
-                && Some(l.span) == self.current_span.get()
-            {
-                // The rest of the empty-element token the stop came in.
-                self.stop_in_empty_tag.set(false);
-                self.dispatch(l);
-            } else if self.stop_in_cdata_start.get() && matches!(l.event, Event::CData(_) | Event::EndCData) {
-                self.stop_in_cdata_start.set(false);
-                match &l.event {
-                    Event::CData(text) => self.cdata_first_token(text, l.raw, l.entity_raw.as_deref(), l.span.start, l.input_start),
-                    _ => self.dispatch(l),
-                }
+            // SAFETY: the lookup is only used while this event is delivered:
+            // it is cleared below, before `l` (and what it borrows) goes.
+            let positions = unsafe { std::mem::transmute::<Positions<'_>, Positions<'static>>(l.positions()) };
+            self.positions.set(Some(positions));
+            self.deliver(l);
+            // A stop reports positions after the event: find their lines and
+            // columns while they can be.
+            if self.stop_requested.get() {
+                self.pos.set(self.resolved(self.pos.get()));
+                self.token_end.set(self.resolved(self.token_end.get()));
             }
+            self.positions.set(None);
         };
         let mut result = parser.feed_located(input, &mut deliver);
         if result.is_ok() && is_final && !self.stop_requested.get() {
@@ -608,6 +608,35 @@ impl Shim {
                 self.input_pos.set(error_input.unwrap_or(parsed_input));
                 XML_STATUS_ERROR
             }
+        }
+    }
+
+    /// One event from the parser: delivered, or after a stop, what
+    /// libexpat still delivers of the token the stop came in.
+    fn deliver(&self, l: Located<'_>) {
+        if !self.stop_requested.get() {
+            self.dispatch(l);
+        } else if self.stop_in_empty_tag.get()
+            && matches!(l.event, Event::EndElement(_))
+            && Some(l.span) == self.current_span.get()
+        {
+            // The rest of the empty-element token the stop came in.
+            self.stop_in_empty_tag.set(false);
+            self.dispatch(l);
+        } else if self.stop_in_cdata_start.get() && matches!(l.event, Event::CData(_) | Event::EndCData) {
+            self.stop_in_cdata_start.set(false);
+            match &l.event {
+                Event::CData(text) => self.cdata_first_token(text, l.raw, l.entity_raw.as_deref(), at_offset(l.span.start), l.input_start),
+                _ => self.dispatch(l),
+            }
+        }
+    }
+
+    /// `p` with its line and column, if it is known by its offset only.
+    fn resolved(&self, p: Position) -> Position {
+        match (p.line, self.positions.get()) {
+            (0, Some(positions)) => positions.at(p.byte_offset),
+            _ => p,
         }
     }
 
@@ -1041,6 +1070,18 @@ fn error_code(kind: ErrorKind) -> XML_Error {
 // ─── event dispatch ───────────────────────────────────────────────────────
 
 /// A C string for a callback argument (XML text never contains NUL).
+/// A place in the document known by its byte offset only (line 0): its
+/// line and column are found when asked for (`Shim::resolved`), while the
+/// event it is in is delivered.
+fn at_offset(offset: usize) -> Position {
+    Position { line: 0, column: 0, byte_offset: offset }
+}
+
+/// `p` moved on past `s`, known by its offset only.
+fn past(p: Position, s: &str) -> Position {
+    at_offset(p.byte_offset + s.len())
+}
+
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
 }
@@ -1154,13 +1195,16 @@ impl Shim {
             && is_entity_reference(l.raw)
             && !matches!(l.event, Event::ExternalEntityRef { .. } | Event::SkippedEntity(_))
         {
-            let span = (l.span.start.byte_offset, l.span.end.byte_offset);
+            let span = (l.span.start, l.span.end);
             if self.unexpanded.get() == Some(span) {
                 return;
             }
             self.unexpanded.set(Some(span));
             let name = &l.raw[1..l.raw.len() - 1];
-            Located { event: Event::SkippedEntity(name.into()), span: l.span, raw: l.raw, input_start: l.input_start, entity_raw: None }
+            let mut l = l;
+            l.event = Event::SkippedEntity(name.into());
+            l.entity_raw = None;
+            l
         } else {
             self.unexpanded.set(None);
             l
@@ -1180,7 +1224,7 @@ impl Shim {
                 let at = decl_trigger(event, l.raw).unwrap_or(0);
                 let before = &l.raw[..at];
                 (
-                    l.span.start.advance(before),
+                    at_offset(l.span.start + before.len()),
                     l.input_start + self.input_len(before),
                     l.input_start + self.input_len(l.raw),
                 )
@@ -1188,7 +1232,7 @@ impl Shim {
         };
         self.pos.set(pos);
         self.current_span.set(Some(l.span));
-        self.token_end.set(l.span.end);
+        self.token_end.set(at_offset(l.span.end));
         self.input_pos.set(input_pos);
         self.input_end.set(input_end);
         self.in_entity.set(is_entity_reference(l.raw));
@@ -1344,7 +1388,7 @@ impl Shim {
                 if empty_tag && h.start_element.get().is_some() {
                     // An empty element's end comes at the end of its tag
                     // once the start has gone to a start handler.
-                    self.pos.set(l.span.end);
+                    self.pos.set(at_offset(l.span.end));
                     self.input_pos.set(self.input_end.get());
                 }
                 if is_empty_tag(default_raw) {
@@ -1362,7 +1406,7 @@ impl Shim {
                     None => {}
                 }
             }
-            Event::Text(text) => self.character_data(&text, l.raw, from, l.span.start, l.input_start),
+            Event::Text(text) => self.character_data(&text, l.raw, from, at_offset(l.span.start), l.input_start),
             // CDATA sections come in pieces (`with_cdata_pieces`), their
             // text as far as the input goes, as libexpat delivers it.
             Event::StartCData => {
@@ -1377,7 +1421,7 @@ impl Shim {
                     self.stop_in_cdata_start.set(true);
                 }
             }
-            Event::CData(text) => self.cdata_text(&text, l.raw, from, l.span.start, l.input_start),
+            Event::CData(text) => self.cdata_text(&text, l.raw, from, at_offset(l.span.start), l.input_start),
             Event::EndCData => {
                 match h.end_cdata.get() {
                     // SAFETY: registered EndCdataSectionHandler.
@@ -1611,7 +1655,7 @@ impl Shim {
                 if h.default.get().is_none() || self.in_doctype.get().is_none() {
                     return;
                 }
-                let span = (l.span.start.byte_offset, l.span.end.byte_offset);
+                let span = (l.span.start, l.span.end);
                 if self.decl_span.replace(Some(span)) == Some(span) {
                     return; // another attribute of an ATTLIST already dealt with
                 }
@@ -1794,10 +1838,10 @@ impl Shim {
             // One pass over the declaration, from default to default.
             let mut defaults = attlist_defaults(l.raw);
             defaults.sort_by_key(|&(_, at)| at);
-            let (mut from, mut pos, mut input) = (0, l.span.start, l.input_start);
+            let (mut from, mut pos, mut input) = (0, at_offset(l.span.start), l.input_start);
             let mut places = HashMap::new();
             for (name, at) in defaults {
-                pos = pos.advance(&l.raw[from..at]);
+                pos = past(pos, &l.raw[from..at]);
                 input += self.input_len(&l.raw[from..at]);
                 from = at;
                 places.entry(name.to_string()).or_insert((pos, input));
@@ -1806,7 +1850,7 @@ impl Shim {
             *cache = Some(AttlistPlaces { key, places, end });
         }
         let c = cache.as_ref().expect("filled above");
-        let (pos, input) = c.places.get(attribute).copied().unwrap_or((l.span.start, l.input_start));
+        let (pos, input) = c.places.get(attribute).copied().unwrap_or((at_offset(l.span.start), l.input_start));
         (pos, input, c.end)
     }
 
@@ -1856,7 +1900,7 @@ impl Shim {
                 return;
             }
             self.character_data(t, r, None, at.0, at.1);
-            at = (at.0.advance(r), at.1 + self.input_len(r));
+            at = (past(at.0, r), at.1 + self.input_len(r));
         }
     }
 
@@ -1922,7 +1966,7 @@ impl Shim {
     /// One piece of character data from the source at `at` (position,
     /// input offset); returns the place after it.
     fn char_piece(&self, text: &str, raw: &str, at: (Position, usize)) -> (Position, usize) {
-        let end = (at.0.advance(raw), at.1 + self.input_len(raw));
+        let end = (past(at.0, raw), at.1 + self.input_len(raw));
         self.pos.set(at.0);
         self.input_pos.set(at.1);
         self.token_end.set(end.0);
@@ -2230,14 +2274,14 @@ pub extern "C" fn XML_ErrorString(code: XML_Error) -> *const XML_LChar {
 #[no_mangle]
 pub unsafe extern "C" fn XML_GetCurrentLineNumber(parser: XML_Parser) -> XML_Size {
     // SAFETY: see `shim`.
-    unsafe { shim(parser) }.map_or(0, |p| p.pos.get().line as XML_Size)
+    unsafe { shim(parser) }.map_or(0, |p| p.resolved(p.pos.get()).line as XML_Size)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn XML_GetCurrentColumnNumber(parser: XML_Parser) -> XML_Size {
     // libexpat's columns are 0-based; expat-rs's are 1-based.
     // SAFETY: see `shim`.
-    unsafe { shim(parser) }.map_or(0, |p| p.column(p.pos.get()))
+    unsafe { shim(parser) }.map_or(0, |p| p.column(p.resolved(p.pos.get())))
 }
 
 #[no_mangle]

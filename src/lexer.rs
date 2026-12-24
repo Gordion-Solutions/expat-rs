@@ -11,7 +11,8 @@ mod dtd;
 
 use crate::entities::Dtd;
 use crate::chars::{decode_char_ref, first_invalid_char, is_name_char, is_name_start_char, is_xml_char, Edition};
-use crate::error::{line_breaks, ErrorKind, Position, Result, XmlError};
+use crate::error::{ErrorKind, Position, Result, XmlError};
+use crate::lines::LineMap;
 use crate::token::{Attr, Token, XmlDecl};
 
 /// Low-level tokeniser: turns a document into [`Token`]s, checking lexical
@@ -50,6 +51,17 @@ pub struct Lexer<'a> {
     /// The text before `src` ended with `\r`, so a `\n` at its start
     /// completes that line end (incremental parsing).
     starts_after_cr: bool,
+    /// Line and column for the public API, made when first needed: the
+    /// lexer itself tracks byte offsets only (see [`crate::lines`]).
+    lines: Option<LineMap<'a>>,
+}
+
+/// Line and column for attributes' positions.
+fn resolve_attrs(attributes: &mut [Attr<'_>], lines: &LineMap<'_>) {
+    for a in attributes {
+        a.pos = lines.at(a.pos.byte_offset);
+        a.value_pos = lines.at(a.value_pos.byte_offset);
+    }
 }
 
 /// ASCII characters allowed in a name after the first (the same in both
@@ -92,6 +104,7 @@ impl<'a> Lexer<'a> {
             cdata_pieces: false,
             in_cdata: false,
             starts_after_cr: false,
+            lines: None,
         }
     }
 
@@ -147,6 +160,7 @@ impl<'a> Lexer<'a> {
             cdata_pieces: false,
             in_cdata: false,
             starts_after_cr: false,
+            lines: None,
         }
     }
 
@@ -164,12 +178,33 @@ impl<'a> Lexer<'a> {
     /// The position `n` bytes ahead, which must be ASCII and not line
     /// ends: for errors at the character that makes a construct invalid.
     fn ahead(&self, n: usize) -> Position {
-        Position { column: self.pos.column + n as u32, byte_offset: self.pos.byte_offset + n, ..self.pos }
+        Position { byte_offset: self.pos.byte_offset + n, ..self.pos }
     }
 
-    /// Current position: where the next token starts.
-    pub fn position(&self) -> Position {
+    /// Current position: where the next token starts. Line and column are
+    /// worked out from the byte offset, carrying on from the last position
+    /// found.
+    pub fn position(&mut self) -> Position {
+        let at = self.pos.byte_offset;
+        self.line_map().at(at)
+    }
+
+    /// Where the next token starts, as the lexer tracks it: only the byte
+    /// offset is kept up to date.
+    pub(crate) fn here(&self) -> Position {
         self.pos
+    }
+
+    /// `e`, raised by this lexer, with its line and column worked out.
+    pub(crate) fn resolve(&mut self, e: XmlError) -> XmlError {
+        e.resolve(self.line_map())
+    }
+
+    /// The line map for this lexer's text, made on first use.
+    fn line_map(&mut self) -> &LineMap<'a> {
+        let skip = if self.doc_start == usize::MAX { 0 } else { self.doc_start };
+        let (text, after_cr) = (self.text, self.starts_after_cr);
+        self.lines.get_or_insert_with(|| LineMap::new(text, Position::start(), after_cr, skip))
     }
 
     /// Continue after text that ended with `\r` (incremental parsing).
@@ -205,7 +240,6 @@ impl<'a> Lexer<'a> {
         }
         let not_wf = |pos, reason: &str| XmlError::NotWellFormed { kind: ErrorKind::TextDecl, pos, reason: reason.into() };
         self.pos.byte_offset += 5;
-        self.pos.column += 5;
         self.skip_whitespace();
         if self.try_keyword(b"version") {
             self.scan_eq()?;
@@ -265,51 +299,14 @@ impl<'a> Lexer<'a> {
         self
     }
 
-    /// Line/column of an arbitrary byte offset, for errors reported away
-    /// from the current position.
-    fn position_at(&self, byte_offset: usize) -> Position {
-        let before = &self.src[..byte_offset];
-        let (breaks, after_last) = line_breaks(self.starts_after_cr, before);
-        // A byte order mark isn't part of the document: line 1 starts after it.
-        let bom = if self.doc_start == usize::MAX { 0 } else { self.doc_start };
-        // A `\n` completing a `\r\n` begun before `src` starts no column.
-        let line_start = if breaks == 0 { bom.min(byte_offset).max(after_last) } else { after_last };
-        let column = 1 + String::from_utf8_lossy(&before[line_start..]).chars().count() as u32;
-        Position { line: 1 + breaks, column, byte_offset }
-    }
-
-    /// Whether the byte before `offset` is `\r` (so a `\n` there continues
-    /// a line break already counted).
-    fn after_cr(&self, offset: usize) -> bool {
-        if offset == 0 {
-            return self.starts_after_cr;
-        }
-        self.src[offset - 1] == b'\r'
-    }
-
-    /// Advance past one byte, updating line/column. Columns count
-    /// characters, so UTF-8 continuation bytes don't advance the column.
+    /// Advance past one byte.
     fn bump(&mut self) {
-        let at = self.pos.byte_offset;
-        let b = self.src[at];
-        match b {
-            // Completes a `\r\n`: no new line, and no column.
-            b'\n' if self.after_cr(at) => {}
-            b'\n' | b'\r' => {
-                self.pos.line += 1;
-                self.pos.column = 1;
-            }
-            _ => self.pos.column += u32::from(b & 0xC0 != 0x80),
-        }
         self.pos.byte_offset += 1;
     }
 
-    /// Move to `end` (≥ the current offset, on a character boundary),
-    /// updating line and column for everything passed over: the same rules
-    /// as `bump`, applied to the whole run at once.
+    /// Move to `end` (≥ the current offset, on a character boundary).
     fn advance_to(&mut self, end: usize) {
-        let at = self.pos.byte_offset;
-        self.pos = self.pos.advance_bytes(self.after_cr(at), &self.src[at..end]);
+        self.pos.byte_offset = end;
     }
 
     /// Advance to the next byte before `limit` for which `stop` holds and
@@ -387,8 +384,6 @@ impl<'a> Lexer<'a> {
         if byte_len == 1 {
             return self.bump();
         }
-        // A non-ASCII character: one column, and never a line end.
-        self.pos.column += 1;
         self.pos.byte_offset += byte_len;
     }
 
@@ -405,10 +400,8 @@ impl<'a> Lexer<'a> {
             }),
             None           => return Err(XmlError::UnexpectedEof { pos: self.pos, context: "Name" }),
         }
-        // The rest in one pass: ASCII by table, anything else decoded. A
-        // name holds no line ends, so only the column moves.
+        // The rest in one pass: ASCII by table, anything else decoded.
         let mut end = self.pos.byte_offset;
-        let mut chars = 0;
         loop {
             match self.src.get(end) {
                 Some(&b) if b.is_ascii() => {
@@ -423,9 +416,7 @@ impl<'a> Lexer<'a> {
                 },
                 None => break,
             }
-            chars += 1;
         }
-        self.pos.column += chars;
         self.pos.byte_offset = end;
         Ok(self.slice(start))
     }
@@ -563,12 +554,34 @@ impl<'a> Lexer<'a> {
     }
 
     /// Top-level: produce the next token, or `Ok(None)` at end of input.
+    /// The next token, or `None` at the end of the input. Positions in it
+    /// and in errors have their line and column worked out (see
+    /// [`position`](Self::position)).
     pub fn next_token(&mut self) -> Result<Option<Token<'a>>> {
+        let tok = self.next_raw();
+        let lines = self.line_map();
+        match tok {
+            Err(e) => Err(e.resolve(lines)),
+            Ok(Some(Token::StartTag { name, mut attributes })) => {
+                resolve_attrs(&mut attributes, lines);
+                Ok(Some(Token::StartTag { name, attributes }))
+            }
+            Ok(Some(Token::EmptyTag { name, mut attributes })) => {
+                resolve_attrs(&mut attributes, lines);
+                Ok(Some(Token::EmptyTag { name, attributes }))
+            }
+            other => other,
+        }
+    }
+
+    /// [`next_token`](Self::next_token) with positions as the lexer tracks
+    /// them: byte offsets only.
+    pub(crate) fn next_raw(&mut self) -> Result<Option<Token<'a>>> {
         // Per §2.2: every character in the document must match Char. A
         // text token stops just before an invalid character, so the text
         // before it is handled (and any earlier error reported) first.
         let invalid = |lexer: &Self, (offset, c): (usize, char)| {
-            XmlError::InvalidChar { pos: lexer.position_at(offset), char: c }
+            XmlError::InvalidChar { pos: Position { byte_offset: offset, ..lexer.pos }, char: c }
         };
         if let Some(bad @ (offset, _)) = self.first_invalid {
             if offset == self.pos.byte_offset {
@@ -638,11 +651,9 @@ impl<'a> Lexer<'a> {
                 // Could be <!--, <![CDATA[, <!DOCTYPE
                 if self.src[self.pos.byte_offset..].starts_with(b"<!--") {
                     self.pos.byte_offset += 4; // shortcut bump
-                    self.pos.column += 4;
                     Ok(Token::Comment(self.scan_comment_body()?))
                 } else if self.src[self.pos.byte_offset..].starts_with(b"<![CDATA[") {
                     self.pos.byte_offset += 9;
-                    self.pos.column += 9;
                     if self.cdata_pieces {
                         self.in_cdata = true;
                         return Ok(Token::CDataStart);
@@ -676,7 +687,7 @@ impl<'a> Lexer<'a> {
                         kind: if target == "xml" { ErrorKind::MisplacedXmlPi } else { ErrorKind::InvalidToken },
                         // A misplaced declaration at its start, a reserved
                         // target after it (as libexpat reports them).
-                        pos: if target == "xml" { self.position_at(start) } else { self.pos },
+                        pos: if target == "xml" { Position { byte_offset: start, ..self.pos } } else { self.pos },
                         reason: if target == "xml" {
                             "XML declaration allowed only at the start of the document".into()
                         } else {
@@ -867,7 +878,6 @@ impl<'a> Lexer<'a> {
             let after = self.pos.byte_offset + kw.len();
             if !self.char_at(after).is_some_and(|(c, _)| is_name_char(c, self.edition)) {
                 self.pos.byte_offset += kw.len();
-                self.pos.column += kw.len() as u32;
                 return true;
             }
         }

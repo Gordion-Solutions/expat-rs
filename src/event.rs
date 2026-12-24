@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use crate::error::Position;
 use crate::external::EntityContext;
+use crate::lines::LineMap;
 use crate::token::XmlDecl;
 
 /// Something the parser found in the document, in document order.
@@ -289,17 +290,61 @@ pub enum Quantifier {
     Plus,
 }
 
-/// Where an event came from in the (decoded) input: from `start` up to,
-/// not including, `end`. Events produced by an entity reference carry the
-/// span of the reference; events for internal-subset declarations, the
-/// span of their declaration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where an event came from in the (decoded) input, as byte offsets from
+/// the start of the document: from `start` up to, not including, `end`.
+/// Events produced by an entity reference carry the span of the reference;
+/// events for internal-subset declarations, the span of their declaration.
+/// For line and column, see [`Located::start_position`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Span {
-    /// Position of the event's first character.
+    /// Byte offset of the event's first character.
+    pub start: usize,
+    /// Byte offset just after its last character.
+    pub end: usize,
+}
+
+/// The positions of a token while it is handled, in the text being
+/// tokenised; only their byte offsets are kept up to date (see
+/// [`crate::lines`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TokenSpan {
     pub start: Position,
-    /// Position just after its last character.
     pub end: Position,
 }
+
+impl TokenSpan {
+    pub(crate) const START: TokenSpan = TokenSpan { start: Position::start(), end: Position::start() };
+}
+
+/// Finds line and column for byte offsets in the document while an event
+/// is being handled: see [`Located::positions`].
+#[derive(Clone, Copy)]
+pub struct Positions<'a>(pub(crate) &'a LineMap<'a>);
+
+impl Positions<'_> {
+    /// Line and column at byte offset `offset` in the document: one in the
+    /// text the parser holds while the event is handled (the event's span,
+    /// or after it). Carries on from the last offset asked for, so asking in
+    /// order costs one pass over the text in all.
+    pub fn at(&self, offset: usize) -> Position {
+        self.0.at_document(offset)
+    }
+}
+
+impl std::fmt::Debug for Positions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Positions")
+    }
+}
+
+/// Only a way to look positions up: events are equal whatever it is.
+impl PartialEq for Positions<'_> {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Positions<'_> {}
 
 /// An event with its [`Span`] and the source text the span covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,15 +357,36 @@ pub struct Located<'a> {
     /// UTF-8; line endings not normalised).
     pub raw: &'a str,
     /// Where the span starts in the input as given to the parser, in bytes
-    /// before decoding: the same as `span.start.byte_offset` for UTF-8
-    /// input, different for input in other encodings (libexpat's
-    /// `XML_GetCurrentByteIndex` counts these bytes).
+    /// before decoding: the same as `span.start` for UTF-8 input, different
+    /// for input in other encodings (libexpat's `XML_GetCurrentByteIndex`
+    /// counts these bytes).
     pub input_start: usize,
     /// For an event from an internal entity's replacement text (or a loaded
     /// external entity's): the text in it the event came from, as `raw` is
     /// for the document; `span` and `raw` are then the reference's. `None`
     /// for events from the document itself.
     pub entity_raw: Option<Arc<str>>,
+    pub(crate) lines: Positions<'a>,
+}
+
+impl<'a> Located<'a> {
+    /// Line and column of the span's start. Worked out when asked, carrying
+    /// on from the last position asked for: asking for every event's in
+    /// order costs one pass over the document in all.
+    pub fn start_position(&self) -> Position {
+        self.lines.at(self.span.start)
+    }
+
+    /// Line and column just after the span's end (see
+    /// [`start_position`](Self::start_position)).
+    pub fn end_position(&self) -> Position {
+        self.lines.at(self.span.end)
+    }
+
+    /// Line and column for other offsets within or after the span.
+    pub fn positions(&self) -> Positions<'a> {
+        self.lines
+    }
 }
 
 /// [`Located::entity_raw`].

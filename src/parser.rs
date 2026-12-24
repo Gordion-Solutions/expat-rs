@@ -24,11 +24,12 @@ use crate::chars::{is_name_char, Edition};
 use crate::external::{ContextSource, EntityContext};
 use crate::entities::{AmplificationLimits, AttDecl, AttlistTable, Dtd, DtdDecl, EntityDef, EntityTable, ExpansionLimits};
 use crate::error::{ErrorKind, Position, Result, XmlError};
-use crate::event::{normalize_newlines, Attribute, EntityRaw, Event, Located, Span};
+use crate::event::{normalize_newlines, Attribute, EntityRaw, Event, Located, Positions, Span, TokenSpan};
+use crate::lines::LineMap;
 
 /// Events produced while handling a token, each with its span.
 /// Events produced, with where they came from (see [`Located`]).
-pub(crate) type Out<'t> = VecDeque<(Event<'t>, Span, EntityRaw)>;
+pub(crate) type Out<'t> = VecDeque<(Event<'t>, TokenSpan, EntityRaw)>;
 use crate::expand::{ExpandSettings, Expander, ExternalLoader, Frame};
 use crate::lexer::Lexer;
 use crate::namespaces::Namespaces;
@@ -87,7 +88,7 @@ pub(crate) struct State<'l> {
     pub(crate) cr_before_token: bool,
     /// Span attached to the events being emitted: the token being handled,
     /// or the internal-subset declaration being processed.
-    pub span: Span,
+    pub span: TokenSpan,
     /// Entities declared by `<!ENTITY ...>` in the DOCTYPE internal subset.
     pub(crate) entities: Arc<EntityTable>,
     /// Attribute types and defaults from `<!ATTLIST>` declarations.
@@ -146,7 +147,7 @@ pub(crate) struct State<'l> {
     /// `step_entity`), for the reference at `frame_pos`, whose span is
     /// `frame_span`; `frame_bytes` is how much it has brought in so far.
     frames: Vec<Frame>,
-    frame_span: Span,
+    frame_span: TokenSpan,
     frame_pos: Position,
     frame_bytes: usize,
     /// The expander's event buffer, kept between steps for its capacity.
@@ -162,7 +163,7 @@ impl<'l> State<'l> {
             saw_doctype: false,
             last_pos: Position::start(),
             cr_before_token: false,
-            span: Span { start: Position::start(), end: Position::start() },
+            span: TokenSpan::START,
             entities: Arc::new(EntityTable::new()),
             attlists: Arc::new(AttlistTable::default()),
             edition: Edition::default(),
@@ -186,7 +187,7 @@ impl<'l> State<'l> {
             direct_bytes: 0,
             expanded_bytes_total: 0,
             frames: Vec::new(),
-            frame_span: Span { start: Position::start(), end: Position::start() },
+            frame_span: TokenSpan::START,
             frame_pos: Position::start(),
             frame_bytes: 0,
             entity_events: Vec::new(),
@@ -396,7 +397,7 @@ impl<'l> State<'l> {
         let standalone = self.standalone == Some(true);
         let item_span = self.span;
         for (decl, (start, end)) in dtd.decls.into_iter().zip(dtd.spans) {
-            self.span = Span { start, end };
+            self.span = TokenSpan { start, end };
             match decl {
                 DtdDecl::PeRef(name) => {
                     self.dtd_pe_refs = true;
@@ -705,6 +706,8 @@ pub struct Parser<'a> {
     /// Events produced but not yet returned by `next_event`.
     out: Out<'a>,
     done: bool,
+    /// Line and column for events' and errors' offsets, when asked.
+    lines: LineMap<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -712,7 +715,10 @@ impl<'a> Parser<'a> {
     /// no namespace processing, no external entities, default
     /// [`ExpansionLimits`].
     pub fn new(src: &'a str) -> Self {
-        Self { src, lexer: Lexer::new(src), state: State::new(), out: VecDeque::new(), done: false }
+        // A byte order mark takes no column (as `Lexer::new` skips it).
+        let bom = if src.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+        let lines = LineMap::new(src, Position::start(), false, bom);
+        Self { src, lexer: Lexer::new(src), state: State::new(), out: VecDeque::new(), done: false, lines }
     }
 
     /// Select the XML 1.0 edition whose Name rules apply. Default:
@@ -783,18 +789,21 @@ impl<'a> Parser<'a> {
 
     /// Produce the next event, or `Ok(None)` at end of well-formed input.
     pub fn next_event(&mut self) -> Result<Option<Event<'a>>> {
-        self.fill()?;
+        self.fill().map_err(|e| e.resolve(&self.lines))?;
         Ok(self.out.pop_front().map(|(event, _, _)| event))
     }
 
     /// Like [`next_event`](Self::next_event), with the event's [`Span`]
-    /// and the source text it came from.
-    pub fn next_located(&mut self) -> Result<Option<Located<'a>>> {
-        self.fill()?;
+    /// and the source text it came from. The event borrows the parser, for
+    /// [`Located::start_position`]; its event and text borrow only the
+    /// document.
+    pub fn next_located(&mut self) -> Result<Option<Located<'_>>> {
+        self.fill().map_err(|e| e.resolve(&self.lines))?;
         Ok(self.out.pop_front().map(|(event, span, entity_raw)| {
-            let raw = self.src.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
+            let span = Span { start: span.start.byte_offset, end: span.end.byte_offset };
+            let raw = self.src.get(span.start..span.end).unwrap_or("");
             // The input is the text itself.
-            Located { event, span, raw, input_start: span.start.byte_offset, entity_raw }
+            Located { event, span, raw, input_start: span.start, entity_raw, lines: Positions(&self.lines) }
         }))
     }
 
@@ -807,12 +816,12 @@ impl<'a> Parser<'a> {
             if self.state.step_entity(&mut self.out)? {
                 continue;
             }
-            let start = self.lexer.position();
+            let start = self.lexer.here();
             self.state.last_pos = start;
-            match self.lexer.next_token()? {
+            match self.lexer.next_raw()? {
                 Some(tok) => {
-                    self.state.span = Span { start, end: self.lexer.position() };
-                    self.state.direct_bytes = self.lexer.position().byte_offset as u64;
+                    self.state.span = TokenSpan { start, end: self.lexer.here() };
+                    self.state.direct_bytes = self.lexer.here().byte_offset as u64;
                     let dtd = self.lexer.take_dtd();
                     self.state.handle(tok, dtd, &mut self.out)?;
                 }

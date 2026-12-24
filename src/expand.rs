@@ -364,7 +364,9 @@ impl<'e, 'l> Expander<'e, 'l> {
         let lexer = if external { Lexer::new(&text) } else { Lexer::new_checked(&text) };
         let mut lexer = lexer.with_edition(self.edition);
         if external {
-            lexer.skip_text_decl().map_err(|e| self.in_entity(name, e))?;
+            if let Err(e) = lexer.skip_text_decl() {
+                return Err(self.in_entity(name, lexer.resolve(e)));
+            }
         }
         let at = lexer.checkpoint();
         self.frames.push(Frame { name: name.to_string(), text, at, open: Vec::new() });
@@ -381,8 +383,11 @@ impl<'e, 'l> Expander<'e, 'l> {
         let Some(mut frame) = self.frames.pop() else { return Ok(false) };
         let text = Arc::clone(&frame.text);
         let mut lexer = Lexer::resume(&text, frame.at, self.edition);
-        let start = lexer.position().byte_offset;
-        let tok = lexer.next_token().map_err(|e| self.in_entity(&frame.name, e))?;
+        let start = lexer.here().byte_offset;
+        let tok = match lexer.next_raw() {
+            Ok(tok) => tok,
+            Err(e) => return Err(self.in_entity(&frame.name, lexer.resolve(e))),
+        };
         frame.at = lexer.checkpoint();
         let Some(tok) = tok else {
             // The entity is done; it closes what it opened.
@@ -392,7 +397,7 @@ impl<'e, 'l> Expander<'e, 'l> {
                 None => Ok(true),
             };
         };
-        let raw = &text[start..lexer.position().byte_offset];
+        let raw = &text[start..lexer.here().byte_offset];
         // Often one token is the whole text (a short entity): share it.
         let from: EntityRaw = Some(if raw.len() == text.len() { Arc::clone(&text) } else { Arc::from(raw) });
         match tok {
@@ -501,7 +506,7 @@ fn is_plain_text(text: &str) -> bool {
     #[cfg(debug_assertions)]
     if plain && !text.is_empty() {
         let mut lexer = Lexer::new_checked(text);
-        let tokens = (lexer.next_token(), lexer.next_token());
+        let tokens = (lexer.next_raw(), lexer.next_raw());
         assert!(matches!(tokens, (Ok(Some(Token::Text(t))), Ok(None)) if t.len() == text.len()),
             "plain replacement text {text:?} is not one text token: {tokens:?}");
     }
