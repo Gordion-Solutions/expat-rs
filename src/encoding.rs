@@ -430,6 +430,12 @@ impl StreamDecoder {
     /// its length in UTF-8 and ASCII, one byte per character in single-byte
     /// encodings, two or four per character in UTF-16. (Before the encoding
     /// is known, and for text fed as text, its length.)
+    /// Whether each byte of text is a byte of input (UTF-8 and ASCII, or
+    /// no input yet): input offsets are then text offsets.
+    pub(crate) fn byte_for_byte(&self) -> bool {
+        matches!(&self.kind, None | Some(Kind::Bit8(Kind8::Utf8 | Kind8::Ascii)))
+    }
+
     pub(crate) fn input_len(&self, text: &str) -> usize {
         match &self.kind {
             None | Some(Kind::Bit8(Kind8::Utf8 | Kind8::Ascii)) => text.len(),

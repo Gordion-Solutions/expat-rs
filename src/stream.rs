@@ -259,6 +259,9 @@ impl<'l> StreamParser<'l> {
     /// of `buf` (an error in input not yet decoded, such as an encoding
     /// declaration), each further byte counts as one.
     fn input_at(&self, at: usize) -> usize {
+        if self.decoder.byte_for_byte() {
+            return self.input_base + at;
+        }
         if at > self.buf.len() {
             return self.input_at(self.buf.len()) + (at - self.buf.len());
         }
