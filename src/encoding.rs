@@ -364,25 +364,31 @@ impl StreamDecoder {
             }
             Kind::Bit8(k) => {
                 let k = *k;
-                let (valid, bad) = match std::str::from_utf8(&self.pending) {
-                    Ok(s) => (s.len(), None),
-                    Err(e) if e.error_len().is_some() => (e.valid_up_to(), Some(
-                        error(ErrorKind::InvalidToken, format!("invalid UTF-8 at offset {}", self.offset + e.valid_up_to()))
-                    )),
-                    Err(e) => (e.valid_up_to(), None), // a character continues in the next chunk
+                // A character cut off by the end of the chunk waits for the
+                // next one (or, at the end, is reported as cut off): set
+                // aside first, so that the rest is checked in one pass that
+                // also gives the text.
+                let whole = complete_utf8_prefix(&self.pending);
+                let (text, bad) = match std::str::from_utf8(&self.pending[..whole]) {
+                    Ok(text) => (text, None),
+                    // Rare: checked again up to the bad bytes for the text
+                    // before them.
+                    Err(e) => (
+                        std::str::from_utf8(&self.pending[..e.valid_up_to()]).unwrap_or(""),
+                        Some(error(ErrorKind::InvalidToken, format!("invalid UTF-8 at offset {}", self.offset + e.valid_up_to()))),
+                    ),
                 };
                 // As for byte maps: what comes before a bad byte is output
                 // first.
-                let (valid, bad) = match (k == Kind8::Ascii).then(|| self.pending[..valid].iter().position(|&b| b >= 0x80)).flatten() {
-                    Some(i) => (i, Some(check_ascii(&self.pending[i..i + 1], self.offset + i).unwrap_err())),
-                    None => (valid, bad),
+                let (text, bad) = match (k == Kind8::Ascii).then(|| text.bytes().position(|b| b >= 0x80)).flatten() {
+                    Some(i) => (&text[..i], Some(check_ascii(&self.pending[i..i + 1], self.offset + i).unwrap_err())),
+                    None => (text, bad),
                 };
+                out.push_str(text);
                 if let Some(bad) = bad {
-                    out.push_str(std::str::from_utf8(&self.pending[..valid]).expect("validated above"));
                     return Err(bad);
                 }
-                out.push_str(std::str::from_utf8(&self.pending[..valid]).expect("validated above"));
-                valid
+                text.len()
             }
             Kind::Utf16(be) => {
                 let unit = utf16_unit(*be);
@@ -508,5 +514,55 @@ impl StreamDecoder {
             self.utf16_head = Some(String::new());
         }
         Ok(Some(kind))
+    }
+}
+
+/// The length of `bytes` without a UTF-8 character cut off at its end: the
+/// start of the last character, if its lead byte promises more bytes than
+/// follow it. Invalid bytes are left in, for the check to find.
+fn complete_utf8_prefix(bytes: &[u8]) -> usize {
+    let n = bytes.len();
+    // The last lead byte: at most three continuation bytes back.
+    let Some(lead) = (n.saturating_sub(4)..n).rev().find(|&i| bytes[i] & 0xC0 != 0x80) else { return n };
+    let wanted = match bytes[lead] {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    };
+    if n - lead < wanted { lead } else { n }
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::StreamDecoder;
+
+    /// UTF-8 fed in two pieces, split anywhere: the same text, or an error
+    /// at the same offset, as checking all of it at once.
+    #[test]
+    fn utf8_in_two_pieces_decodes_as_a_whole() {
+        // Lead and continuation bytes of 2-, 3- and 4-byte characters, and
+        // bytes that are never UTF-8.
+        let alphabet = [b'a', 0xC3, 0xA9, 0xE6, 0xBC, 0xA2, 0xF0, 0x9D, 0x84, 0x9E, 0xFF];
+        let n = alphabet.len();
+        for len in 0..=5u32 {
+            for mut code in 0..n.pow(len) {
+                let bytes: Vec<u8> = (0..len).map(|_| { let b = alphabet[code % n]; code /= n; b }).collect();
+                let whole = std::str::from_utf8(&bytes);
+                for cut in 0..=bytes.len() {
+                    let mut d = StreamDecoder::with_encoding("UTF-8");
+                    let mut out = String::new();
+                    let got = d.decode(&bytes[..cut], false, &mut out).and_then(|()| d.decode(&bytes[cut..], true, &mut out));
+                    match whole {
+                        Ok(text) => assert_eq!((got.is_ok(), out.as_str()), (true, text), "{bytes:x?} cut {cut}"),
+                        Err(e) => {
+                            assert!(got.is_err(), "{bytes:x?} cut {cut}: accepted {out:?}");
+                            // What comes before the bad bytes is output.
+                            assert_eq!(out.as_bytes(), &bytes[..e.valid_up_to()], "{bytes:x?} cut {cut}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
