@@ -1,13 +1,15 @@
 //! Differential: StreamParser fed the input in fuzzer-chosen chunks must
 //! give exactly what Parser gives on the whole input (with consecutive
-//! text pieces joined, since streamed text may arrive in more pieces).
+//! text pieces joined, since streamed text may arrive in more pieces),
+//! with the same line and column for every event but text.
 #![no_main]
 
-use expat_rs::{decode, Event, Parser, StreamParser, XmlError};
+use expat_rs::{decode, Event, Located, Parser, StreamParser, XmlError};
 use libfuzzer_sys::fuzz_target;
 
-fn record(out: &mut Vec<String>, e: Event<'_>) {
-    if let Event::Text(t) = &e {
+fn record(out: &mut Vec<String>, l: Located<'_>) {
+    let e = &l.event;
+    if let Event::Text(t) = e {
         if let Some(last) = out.last_mut() {
             if let Some(prev) = last.strip_prefix("T:") {
                 *last = format!("T:{prev}{t}");
@@ -16,7 +18,7 @@ fn record(out: &mut Vec<String>, e: Event<'_>) {
         }
         out.push(format!("T:{t}"));
     } else {
-        out.push(format!("{e:?}"));
+        out.push(format!("{e:?} {:?} {:?}", l.start_position(), l.end_position()));
     }
 }
 
@@ -34,7 +36,7 @@ fuzz_target!(|data: &[u8]| {
     let mut p = Parser::new(&text);
     if namespaces { p = p.with_namespaces(); }
     let whole_result: Result<(), XmlError> = (|| {
-        while let Some(e) = p.next_event()? { record(&mut whole, e); }
+        while let Some(l) = p.next_located()? { record(&mut whole, l); }
         Ok(())
     })();
 
@@ -43,9 +45,9 @@ fuzz_target!(|data: &[u8]| {
     if namespaces { s = s.with_namespaces(); }
     let stream_result: Result<(), XmlError> = (|| {
         for chunk in bytes.chunks(step) {
-            s.feed(chunk, |e| record(&mut streamed, e))?;
+            s.feed_located(chunk, |l| record(&mut streamed, l))?;
         }
-        s.finish(|e| record(&mut streamed, e))
+        s.finish_located(|l| record(&mut streamed, l))
     })();
 
     match (&whole_result, &stream_result) {
