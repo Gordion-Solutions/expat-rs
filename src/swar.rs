@@ -28,6 +28,22 @@ pub(crate) fn eq_mask(v: u64, b: u8) -> u64 {
     !(((x & LOWS) + LOWS) | x) & HIGHS
 }
 
+/// The offset of the first byte of `bytes` that is one of `stops`, eight
+/// bytes at a time.
+pub(crate) fn find_any3(bytes: &[u8], stops: [u8; 3]) -> Option<usize> {
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let v = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("eight bytes"));
+        // Exact masks, so the lowest set bit is the first match.
+        let m = eq_mask(v, stops[0]) | eq_mask(v, stops[1]) | eq_mask(v, stops[2]);
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    bytes[i..].iter().position(|b| stops.contains(b)).map(|j| i + j)
+}
+
 /// Non-zero if any byte of `v` is less than `n` (at most 128).
 pub(crate) fn has_less(v: u64, n: u8) -> u64 {
     v.wrapping_sub(ONES * u64::from(n)) & !v & HIGHS
@@ -45,6 +61,18 @@ mod tests {
 
     fn word(bytes: [u8; 8]) -> u64 {
         u64::from_ne_bytes(bytes)
+    }
+
+    #[test]
+    fn find_any3_finds_the_first_stop() {
+        let alphabet = [b'a', b'<', b'&', b']', 0x80, 0xFF, 0x3B];
+        for len in 0..20 {
+            for seed in 0..400u32 {
+                let bytes: Vec<u8> = (0..len).map(|i| alphabet[((seed.wrapping_mul(2654435761) >> (i % 29)) as usize + i) % alphabet.len()]).collect();
+                let plain = bytes.iter().position(|b| b"<&]".contains(b));
+                assert_eq!(find_any3(&bytes, *b"<&]"), plain, "{bytes:?}");
+            }
+        }
     }
 
     #[test]

@@ -310,12 +310,32 @@ impl<'a> Lexer<'a> {
     }
 
     /// Advance to the next byte before `limit` for which `stop` holds and
-    /// return it, or advance to `limit` and return `None`. Only for ASCII
-    /// stop bytes, so the new position is a character boundary.
+    /// return it, or advance to `limit` and return `None`, a byte at a time
+    /// (for runs too short to gain from `skip_to_any3`). Only for ASCII stop
+    /// bytes, so the new position is a character boundary.
     fn skip_until(&mut self, limit: usize, stop: impl Fn(u8) -> bool) -> Option<u8> {
         let from = self.pos.byte_offset;
         let limit = limit.min(self.src.len());
         match self.src[from..limit].iter().position(|&b| stop(b)) {
+            Some(i) => {
+                self.advance_to(from + i);
+                Some(self.src[from + i])
+            }
+            None => {
+                self.advance_to(limit);
+                None
+            }
+        }
+    }
+
+    /// Advance to the next byte before `limit` that is one of `stops` and
+    /// return it, or advance to `limit` and return `None`, eight bytes at a
+    /// time. Only for ASCII stop bytes, so the new position is a character
+    /// boundary.
+    fn skip_to_any3(&mut self, limit: usize, stops: [u8; 3]) -> Option<u8> {
+        let from = self.pos.byte_offset;
+        let limit = limit.min(self.src.len());
+        match crate::swar::find_any3(&self.src[from..limit], stops) {
             Some(i) => {
                 self.advance_to(from + i);
                 Some(self.src[from + i])
@@ -461,7 +481,7 @@ impl<'a> Lexer<'a> {
     fn scan_comment_body(&mut self) -> Result<&'a str> {
         let start = self.pos.byte_offset;
         loop {
-            if self.skip_until(usize::MAX, |b| b == b'-').is_none() {
+            if self.skip_to_any3(usize::MAX, [b'-'; 3]).is_none() {
                 return Err(XmlError::UnexpectedEof { pos: self.pos, context: "Comment" });
             }
             if self.peek(1) == Some(b'-') {
@@ -488,7 +508,7 @@ impl<'a> Lexer<'a> {
     fn scan_cdata_body(&mut self) -> Result<&'a str> {
         let start = self.pos.byte_offset;
         loop {
-            if self.skip_until(usize::MAX, |b| b == b']').is_none() {
+            if self.skip_to_any3(usize::MAX, [b']'; 3]).is_none() {
                 return Err(XmlError::UnexpectedEof { pos: self.pos, context: "CDATA" });
             }
             if self.peek(1) == Some(b']') && self.peek(2) == Some(b'>') {
@@ -520,7 +540,7 @@ impl<'a> Lexer<'a> {
             Some((offset, _)) if offset >= start => offset,
             _ => usize::MAX,
         };
-        while self.skip_until(stop, |b| b == b']') == Some(b']') {
+        while self.skip_to_any3(stop, [b']'; 3]) == Some(b']') {
             if self.peek(1) == Some(b']') && self.peek(2) == Some(b'>') {
                 break;
             }
@@ -541,7 +561,7 @@ impl<'a> Lexer<'a> {
         }
         let start = self.pos.byte_offset;
         loop {
-            if self.skip_until(usize::MAX, |b| b == b'?').is_none() {
+            if self.skip_to_any3(usize::MAX, [b'?'; 3]).is_none() {
                 return Err(XmlError::UnexpectedEof { pos: self.pos, context: "PI" });
             }
             if self.peek(1) == Some(b'>') {
@@ -893,7 +913,7 @@ impl<'a> Lexer<'a> {
             Some((offset, _)) if offset >= start => offset,
             _ => usize::MAX,
         };
-        while self.skip_until(stop, |b| b == b'<' || b == b'&' || b == b']') == Some(b']') {
+        while self.skip_to_any3(stop, *b"<&]") == Some(b']') {
             // Per §2.4: `]]>` MUST NOT occur in character data. Text before
             // it is returned first, so any earlier error is reported first.
             if self.peek(1) == Some(b']') && self.peek(2) == Some(b'>') {
