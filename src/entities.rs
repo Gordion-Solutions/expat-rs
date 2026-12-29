@@ -116,6 +116,7 @@ pub(crate) enum DtdDecl {
         /// Default value as written between the quotes (plain or #FIXED);
         /// `None` for #REQUIRED and #IMPLIED.
         default: Option<String>,
+        /// Where the default's literal starts, for errors in it.
         pos: Position,
     },
     /// A processing instruction in the internal subset (§2.6).

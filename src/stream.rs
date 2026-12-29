@@ -23,7 +23,6 @@
 //! way. Events are still delivered in order, at the latest by `finish`.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 
 use crate::chars::Edition;
 use crate::encoding::{EncodingMap, StreamDecoder, UnknownEncodingHandler};
@@ -259,21 +258,7 @@ impl<'l> StreamParser<'l> {
     /// of `buf` (an error in input not yet decoded, such as an encoding
     /// declaration), each further byte counts as one.
     fn input_at(&self, at: usize) -> usize {
-        if self.decoder.byte_for_byte() {
-            return self.input_base + at;
-        }
-        if at > self.buf.len() {
-            return self.input_at(self.buf.len()) + (at - self.buf.len());
-        }
-        let at = floor_char_boundary(&self.buf, at);
-        let (done, bytes) = self.measured.get();
-        let bytes = if at >= done {
-            bytes + self.decoder.input_len(&self.buf[done..at])
-        } else {
-            self.decoder.input_len(&self.buf[..at])
-        };
-        self.measured.set((at, bytes));
-        self.input_base + bytes
+        InputMap { decoder: &self.decoder, buf: &self.buf, base: self.input_base, measured: &self.measured }.at(at)
     }
 
     /// Where `pos` (a position in the decoded document, at or after
@@ -457,7 +442,6 @@ impl<'l> StreamParser<'l> {
             .with_cdata_pieces(self.state.cdata_pieces, self.in_cdata)
             .in_subset(self.in_subset)
             .after_cr_at_start(self.after_cr);
-        let mut out = VecDeque::new();
         let mut consumed: Option<Position> = None;
         loop {
             let start = lexer.here();
@@ -561,22 +545,19 @@ impl<'l> StreamParser<'l> {
                     self.state.span = TokenSpan { start, end };
                     self.state.cr_before_token = self.cr_before(start.byte_offset);
                     self.state.direct_bytes = (base.byte_offset + end.byte_offset) as u64;
+                    let mut out = Deliver {
+                        handler: &mut handler,
+                        input: InputMap { decoder: &self.decoder, buf: &self.buf, base: self.input_base, measured: &self.measured },
+                        base: base.byte_offset,
+                        lines: &lines,
+                        delivered: 0,
+                    };
                     self.state.handle(tok, dtd, &mut out).map_err(|e| e.resolve(&lines))?;
-                    if self.state.spare_attrs.capacity() != 0 {
-                        lexer.give_attrs(std::mem::take(&mut self.state.spare_attrs));
-                    }
                     // An entity reference's replacement text is delivered
                     // as it is read.
-                    loop {
-                        for (event, span, entity_raw) in out.drain(..) {
-                            let input_start = self.input_at(span.start.byte_offset);
-                            let raw = self.buf.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
-                            let span = Span { start: base.byte_offset + span.start.byte_offset, end: base.byte_offset + span.end.byte_offset };
-                            handler(Located { event, span, raw, input_start, entity_raw, lines: Positions(&lines) });
-                        }
-                        if !self.state.step_entity(&mut out).map_err(|e| e.resolve(&lines))? {
-                            break;
-                        }
+                    while self.state.step_entity(&mut out).map_err(|e| e.resolve(&lines))? {}
+                    if self.state.spare_attrs.capacity() != 0 {
+                        lexer.give_attrs(std::mem::take(&mut self.state.spare_attrs));
                     }
                     consumed = Some(end);
                     if let Some((cr_start, cr_end)) = lone_cr {
@@ -584,13 +565,14 @@ impl<'l> StreamParser<'l> {
                         self.state.cr_before_token = self.cr_before(cr_start.byte_offset);
                         self.state.direct_bytes = (base.byte_offset + cr_end.byte_offset) as u64;
                         let cr: &str = &self.buf[cr_start.byte_offset..cr_end.byte_offset];
+                        let mut out = Deliver {
+                            handler: &mut handler,
+                            input: InputMap { decoder: &self.decoder, buf: &self.buf, base: self.input_base, measured: &self.measured },
+                            base: base.byte_offset,
+                            lines: &lines,
+                            delivered: 0,
+                        };
                         self.state.handle(Token::Text(cr), Dtd::default(), &mut out).map_err(|e| e.resolve(&lines))?;
-                        for (event, span, entity_raw) in out.drain(..) {
-                            let input_start = self.input_at(span.start.byte_offset);
-                            let raw = self.buf.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
-                            let span = Span { start: base.byte_offset + span.start.byte_offset, end: base.byte_offset + span.end.byte_offset };
-                            handler(Located { event, span, raw, input_start, entity_raw, lines: Positions(&lines) });
-                        }
                         consumed = Some(cr_end);
                         continue;
                     }
@@ -654,4 +636,57 @@ fn floor_char_boundary(s: &str, mut at: usize) -> usize {
         at -= 1;
     }
     at
+}
+
+/// What finding an offset in the input as given needs (see
+/// `StreamParser::input_at`), apart from the rest of the parser, so that it
+/// can be used while the parser handles a token.
+struct InputMap<'p> {
+    decoder: &'p StreamDecoder,
+    buf: &'p str,
+    base: usize,
+    measured: &'p Cell<(usize, usize)>,
+}
+
+impl InputMap<'_> {
+    fn at(&self, at: usize) -> usize {
+        if self.decoder.byte_for_byte() {
+            return self.base + at;
+        }
+        if at > self.buf.len() {
+            return self.at(self.buf.len()) + (at - self.buf.len());
+        }
+        let at = floor_char_boundary(self.buf, at);
+        let (done, bytes) = self.measured.get();
+        let bytes = if at >= done {
+            bytes + self.decoder.input_len(&self.buf[done..at])
+        } else {
+            self.decoder.input_len(&self.buf[..at])
+        };
+        self.measured.set((at, bytes));
+        self.base + bytes
+    }
+}
+
+/// Delivers events to the caller's handler as they are produced.
+struct Deliver<'p, 't, F> {
+    handler: &'p mut F,
+    input: InputMap<'t>,
+    /// Where `buf` starts in the document.
+    base: usize,
+    lines: &'p LineMap<'t>,
+    delivered: usize,
+}
+
+impl<'t, F: FnMut(Located<'_>)> crate::parser::Sink<'t> for Deliver<'_, 't, F> {
+    fn event(&mut self, event: Event<'t>, span: TokenSpan, entity_raw: crate::event::EntityRaw) {
+        let input_start = self.input.at(span.start.byte_offset);
+        let raw = self.input.buf.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
+        let span = Span { start: self.base + span.start.byte_offset, end: self.base + span.end.byte_offset };
+        (self.handler)(Located { event, span, raw, input_start, entity_raw, lines: Positions(self.lines) });
+        self.delivered += 1;
+    }
+    fn delivered(&self) -> usize {
+        self.delivered
+    }
 }

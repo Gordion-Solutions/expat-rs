@@ -19,7 +19,23 @@ them, so a caller that doesn't ask doesn't pay for them.
 - `Positions`, from `Located::positions`: line and column for byte
   offsets in the document while an event is handled.
 
+### Changed
+- `StreamParser` delivers each event as it is produced, as libexpat calls
+  its handlers, so events can come before an error found later in the
+  same tag or declaration, as in libexpat: namespace declarations read
+  before an element fails (each then ended again, innermost first), and
+  the attribute definitions of an `<!ATTLIST>` before one in error.
+  `Parser` returns those events, then the error.
+
 ### Fixed
+- With namespace processing, a name in a tag that is not a QName is
+  reported as libexpat reports it: as the tag is read, before anything
+  about the tag, at the character that breaks the rule.
+- An error in an attribute default is reported at the default's literal;
+  a reference in it to an external or unparsed entity, or a bad
+  character reference, at the reference (as in libexpat). A reference to
+  an unparsed entity in a document's attribute value is likewise
+  reported at the reference.
 - `]]>` after the root element is junk after the document element, as
   libexpat reports it, whether the document is parsed whole or fed in
   pieces (whole, it was reported as `]]>` in character data).

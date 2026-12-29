@@ -158,21 +158,8 @@ impl<'e, 'l> Expander<'e, 'l> {
         let mut out = Vec::with_capacity(attrs.len() + declared.map_or(0, |d| d.decls.len()));
         for a in attrs {
             let cdata = declared.and_then(|d| d.get(a.name)).is_none_or(|d| d.cdata);
-            self.failed_ref = None;
-            let value = self.attr_value(a.value, cdata).map_err(|e| match (e, self.failed_ref) {
-                // As libexpat does, a bad character reference in the value,
-                // or a reference to an external entity, is reported at the
-                // reference (when the tag is in the document, not in an
-                // entity); other errors at the tag.
-                (XmlError::NotWellFormed { kind, reason, .. }, Some((nth, char_ref)))
-                    if !in_entity
-                        && (kind == ErrorKind::AttributeExternalEntityRef || (char_ref && kind == ErrorKind::BadCharRef)) =>
-                {
-                    let at = a.value.match_indices('&').nth(nth).map_or(0, |(i, _)| i);
-                    XmlError::NotWellFormed { pos: a.value_pos.advance(&a.value[..at]), kind, reason }
-                }
-                (e, _) => e,
-            })?;
+            // (A tag in an entity has no document positions for its values.)
+            let value = if in_entity { self.attr_value(a.value, cdata)? } else { self.attr_value_at(a.value, cdata, a.value_pos)? };
             out.push(Attribute { name: Cow::Borrowed(a.name), namespace: None, value, specified: true });
         }
         if let Some(declared) = declared {
@@ -198,6 +185,24 @@ impl<'e, 'l> Expander<'e, 'l> {
             }
         }
         Ok(out)
+    }
+
+    /// `attr_value` for a value written in the document at `value_pos`
+    /// (just inside its quote). As libexpat does, a bad character
+    /// reference in it, or a reference to an external or unparsed entity,
+    /// is reported at the reference; other errors where `self.pos` is.
+    pub fn attr_value_at<'x>(&mut self, raw: &'x str, cdata: bool, value_pos: Position) -> Result<Cow<'x, str>> {
+        self.failed_ref = None;
+        self.attr_value(raw, cdata).map_err(|e| match (e, self.failed_ref) {
+            (XmlError::NotWellFormed { kind, reason, .. }, Some((nth, char_ref)))
+                if matches!(kind, ErrorKind::AttributeExternalEntityRef | ErrorKind::BinaryEntityRef)
+                    || (char_ref && kind == ErrorKind::BadCharRef) =>
+            {
+                let at = raw.match_indices('&').nth(nth).map_or(0, |(i, _)| i);
+                XmlError::NotWellFormed { pos: value_pos.advance(&raw[..at]), kind, reason }
+            }
+            (e, _) => e,
+        })
     }
 
     /// Normalise an attribute value as written (§3.3.3), checking the

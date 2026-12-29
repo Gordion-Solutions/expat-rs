@@ -41,6 +41,23 @@ const CASES: &[Case] = &[
     ("')*' before root", b")*<doc/>", false, Some(ErrorKind::Syntax), 1, 0),
     ("')' before root", b")<doc/>", false, Some(ErrorKind::InvalidToken), 1, 1),
     ("'*' before root", b"*<doc/>", false, Some(ErrorKind::InvalidToken), 1, 0),
+    // With namespaces, names in a tag must be QNames: reported as the tag
+    // is read, at the character that breaks the rule.
+    ("qname: leading colon", b"<a xmlns:b='urn:b' :c='1'/>", true, Some(ErrorKind::InvalidToken), 1, 19),
+    ("qname: nothing after colon", b"<a xmlns:b='urn:b' c:='1'/>", true, Some(ErrorKind::InvalidToken), 1, 21),
+    ("qname: two colons", b"<a xmlns:b='urn:b' b:c:d='1'/>", true, Some(ErrorKind::InvalidToken), 1, 22),
+    ("qname: element, two colons", b"<x:y:z xmlns:b='urn:b'/>", true, Some(ErrorKind::InvalidToken), 1, 4),
+    ("qname: declaration, two colons", b"<a xmlns:b='urn:b' xmlns:c:d='urn:c'/>", true, Some(ErrorKind::InvalidToken), 1, 26),
+    ("qname: digit after colon", b"<a xmlns:b='urn:b' b:1='1'/>", true, Some(ErrorKind::InvalidToken), 1, 21),
+    // An attribute default in error is reported at its literal.
+    ("attlist default: undefined entity", b"<!DOCTYPE a [<!ATTLIST a x CDATA 'ok' y CDATA '&nope;'>]><a/>", false, Some(ErrorKind::UndefinedEntity), 1, 46),
+    ("attlist default: '<' from entity", b"<!DOCTYPE a [<!ENTITY lt2 '<'><!ATTLIST a x CDATA 'ok' y CDATA '&lt2;'>]><a/>", false, Some(ErrorKind::InvalidToken), 1, 63),
+    // ... but a reference to an external or unparsed entity, or a bad
+    // character reference, at the reference, as in the document.
+    ("attlist default: external entity", b"<!DOCTYPE a [<!ENTITY e SYSTEM 'e'><!ATTLIST a x CDATA 'has &e; in it'>]><a/>", false, Some(ErrorKind::AttributeExternalEntityRef), 1, 60),
+    ("attlist default: unparsed entity", b"<!DOCTYPE a [<!NOTATION n SYSTEM 'x'><!ENTITY e SYSTEM 'e' NDATA n><!ATTLIST a x CDATA '&e;'>]><a/>", false, Some(ErrorKind::BinaryEntityRef), 1, 88),
+    ("attlist default: bad char ref", b"<!DOCTYPE doc [<!ATTLIST doc a CDATA 'x &#0;'>]><doc/>", false, Some(ErrorKind::BadCharRef), 1, 40),
+    ("unparsed entity in attribute", b"<!DOCTYPE doc [<!NOTATION n SYSTEM 'x'><!ENTITY e SYSTEM 'nul' NDATA n>]><doc a='x &e;'/>", false, Some(ErrorKind::BinaryEntityRef), 1, 83),
     ("char ref outside root", b"<a/>&#65;", false, Some(ErrorKind::InvalidToken), 1, 4),
     ("entity ref outside root", b"<a/>&amp;", false, Some(ErrorKind::InvalidToken), 1, 4),
     ("invalid char in content", b"<a>\x01</a>", false, Some(ErrorKind::InvalidToken), 1, 3),
