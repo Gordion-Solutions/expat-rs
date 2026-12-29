@@ -60,6 +60,55 @@ fn utf16_unit(be: bool) -> fn([u8; 2]) -> u16 {
     if be { u16::from_be_bytes } else { u16::from_le_bytes }
 }
 
+/// UTF-16 code units (`bytes`, an even number of them) as UTF-8, up to the
+/// first unpaired surrogate, if any, and its error. Four units at a time
+/// while they are ASCII.
+fn utf16_to_utf8(bytes: &[u8], be: bool, unit: fn([u8; 2]) -> u16) -> (Vec<u8>, Option<std::char::DecodeUtf16Error>) {
+    // Each unit's high byte and the top bit of its low byte, in a word of
+    // four units read little-endian: zero for four ASCII units.
+    let not_ascii: u64 = if be { 0x80FF_80FF_80FF_80FF } else { 0xFF80_FF80_FF80_FF80 };
+    // A unit takes at most three bytes of UTF-8 (a pair, two units, four).
+    let mut out = vec![0; bytes.len() / 2 * 3];
+    let (mut i, mut o) = (0, 0);
+    let mut bad = None;
+    while i < bytes.len() {
+        if i + 8 <= bytes.len() {
+            let word = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("eight bytes"));
+            if word & not_ascii == 0 {
+                // The four low bytes, gathered into one word.
+                let x = if be { word >> 8 } else { word } & 0x00FF_00FF_00FF_00FF;
+                let x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF;
+                let x = (x | (x >> 16)) as u32;
+                out[o..o + 4].copy_from_slice(&x.to_le_bytes());
+                (i, o) = (i + 8, o + 4);
+                continue;
+            }
+        }
+        let u = unit([bytes[i], bytes[i + 1]]);
+        let (c, len) = if u < 0x80 {
+            (Ok(char::from(u as u8)), 2)
+        } else if (0xD800..0xDC00).contains(&u) && i + 4 <= bytes.len() {
+            let pair = [u, unit([bytes[i + 2], bytes[i + 3]])];
+            match char::decode_utf16(pair).next().expect("a unit") {
+                Ok(c) => (Ok(c), 4),
+                Err(e) => (Err(e), 2),
+            }
+        } else {
+            (char::decode_utf16([u]).next().expect("a unit"), 2)
+        };
+        match c {
+            Ok(c) => o += c.encode_utf8(&mut out[o..]).len(),
+            Err(e) => {
+                bad = Some(e);
+                break;
+            }
+        }
+        i += len;
+    }
+    out.truncate(o);
+    (out, bad)
+}
+
 fn decode_utf16(bytes: &[u8], be: bool) -> Result<Cow<'_, str>> {
     let unit = utf16_unit(be);
     let pairs = bytes.chunks_exact(2);
@@ -397,9 +446,10 @@ impl StreamDecoder {
                 if n >= 2 && !last && (0xD800..0xDC00).contains(&unit([self.pending[n - 2], self.pending[n - 1]])) {
                     n -= 2;
                 }
-                let units = self.pending[..n].chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
-                for c in char::decode_utf16(units) {
-                    out.push(c.map_err(|e| error(ErrorKind::InvalidToken, format!("invalid UTF-16: {e}")))?);
+                let (text, bad) = utf16_to_utf8(&self.pending[..n], *be, unit);
+                out.push_str(std::str::from_utf8(&text).expect("UTF-8 from UTF-16"));
+                if let Some(e) = bad {
+                    return Err(error(ErrorKind::InvalidToken, format!("invalid UTF-16: {e}")));
                 }
                 n
             }
@@ -446,8 +496,12 @@ impl StreamDecoder {
         match &self.kind {
             None | Some(Kind::Bit8(Kind8::Utf8 | Kind8::Ascii)) => text.len(),
             // (A multi-byte map's sequences count as one byte each here.)
-            Some(Kind::Bit8(Kind8::Latin1) | Kind::Map(_)) => text.chars().count(),
-            Some(Kind::Utf16(_)) => text.chars().map(|c| if c as u32 > 0xFFFF { 4 } else { 2 }).sum(),
+            Some(Kind::Bit8(Kind8::Latin1) | Kind::Map(_)) => utf8_counts(text).0,
+            // Two bytes a character; four beyond U+FFFF (four UTF-8 bytes).
+            Some(Kind::Utf16(_)) => {
+                let (chars, beyond) = utf8_counts(text);
+                2 * chars + 2 * beyond
+            }
         }
     }
 
@@ -517,6 +571,21 @@ impl StreamDecoder {
     }
 }
 
+/// The number of characters in `text`, and of those beyond U+FFFF, from
+/// its bytes eight at a time: every byte but a continuation byte starts a
+/// character, and a lead byte from 0xF0 starts one beyond U+FFFF.
+fn utf8_counts(text: &str) -> (usize, usize) {
+    let (words, rest) = crate::swar::words(text.as_bytes());
+    let (mut continuations, mut beyond) = (0, 0);
+    for v in words {
+        continuations += crate::swar::continuation_bytes(v) as usize;
+        beyond += crate::swar::four_byte_leads(v) as usize;
+    }
+    continuations += rest.iter().filter(|&&b| b & 0xC0 == 0x80).count();
+    beyond += rest.iter().filter(|&&b| b >= 0xF0).count();
+    (text.len() - continuations, beyond)
+}
+
 /// The length of `bytes` without a UTF-8 character cut off at its end: the
 /// start of the last character, if its lead byte promises more bytes than
 /// follow it. Invalid bytes are left in, for the check to find.
@@ -562,6 +631,53 @@ mod utf8_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod utf16_tests {
+    use super::{utf16_to_utf8, utf16_unit, utf8_counts};
+
+    /// Every sequence of up to six units from a mix of ASCII, other BMP
+    /// characters, surrogates of both halves and bytes that only look
+    /// ASCII in one half, in both byte orders, decodes as
+    /// `char::decode_utf16` does, up to the same first error.
+    #[test]
+    fn utf16_decodes_as_the_standard_library_does() {
+        let alphabet: [u16; 9] = [0x41, 0x7F, 0x80, 0x100, 0x4100, 0xE9, 0xD834, 0xDD1E, 0xFFFF];
+        let n = alphabet.len();
+        for be in [false, true] {
+            let unit = utf16_unit(be);
+            for len in 0..=6u32 {
+                for mut code in 0..n.pow(len) {
+                    let units: Vec<u16> = (0..len).map(|_| { let u = alphabet[code % n]; code /= n; u }).collect();
+                    let bytes: Vec<u8> = units.iter().flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() }).collect();
+                    let mut want = String::new();
+                    let mut want_err = None;
+                    for c in char::decode_utf16(units.iter().copied()) {
+                        match c {
+                            Ok(c) => want.push(c),
+                            Err(e) => { want_err = Some(e); break; }
+                        }
+                    }
+                    let (got, err) = utf16_to_utf8(&bytes, be, unit);
+                    assert_eq!((std::str::from_utf8(&got).unwrap(), err), (want.as_str(), want_err), "{units:x?} be {be}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn utf8_counts_match_counting_characters() {
+        let alphabet = ["a", "é", "漢", "𝄞", "\u{7F}", "\u{80}"];
+        let n = alphabet.len();
+        for len in 0..=12u32 {
+            for mut code in 0..n.pow(len.min(6)) {
+                let s: String = (0..len).map(|_| { let c = alphabet[code % n]; code /= n; c }).collect();
+                let want = (s.chars().count(), s.chars().filter(|&c| c as u32 > 0xFFFF).count());
+                assert_eq!(utf8_counts(&s), want, "{s:?}");
             }
         }
     }

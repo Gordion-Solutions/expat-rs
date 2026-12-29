@@ -55,6 +55,13 @@ pub(crate) fn continuation_bytes(v: u64) -> u32 {
     (v & !(v << 1) & HIGHS).count_ones()
 }
 
+/// How many bytes of `v` are at least 0xF0 (UTF-8 lead bytes of
+/// characters beyond U+FFFF).
+pub(crate) fn four_byte_leads(v: u64) -> u32 {
+    // The high bit of each byte whose top four bits are all 1.
+    (v & (v << 1) & (v << 2) & (v << 3) & HIGHS).count_ones()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
