@@ -19,6 +19,14 @@ them, so a caller that doesn't ask doesn't pay for them.
 - `Positions`, from `Located::positions`: line and column for byte
   offsets in the document while an event is handled.
 
+### Fixed
+- `]]>` after the root element is junk after the document element, as
+  libexpat reports it, whether the document is parsed whole or fed in
+  pieces (whole, it was reported as `]]>` in character data).
+- Before the root element, `]`, `[`, `(`, `|`, `,`, `>` and `)` with an
+  occurrence mark are syntax errors, as libexpat reports them (they were
+  invalid tokens).
+
 ## 0.4.1 — 2026-12-22
 
 ### Changed
