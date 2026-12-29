@@ -462,6 +462,7 @@ impl<'l> StreamParser<'l> {
         loop {
             let start = lexer.here();
             self.state.last_pos = start;
+            lexer.set_in_content(self.state.in_content());
             match lexer.next_raw() {
                 Ok(None) => break,
                 Ok(Some(tok)) => {

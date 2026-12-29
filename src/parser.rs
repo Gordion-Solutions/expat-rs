@@ -217,7 +217,8 @@ impl<'l> State<'l> {
     /// after the root element, an invalid token before it (as libexpat
     /// classifies them).
     /// Text other than whitespace before the root, starting at `s[i..]`.
-    /// libexpat reads a run of name characters there as a name: one ended
+    /// libexpat reads it as declaration tokens: punctuation that is one is
+    /// a syntax error, and a run of name characters is a name: one ended
     /// by whitespace, the end of input or one of `>?[%)|,*+` is a syntax
     /// error at its start, one ended by anything else an invalid token at
     /// that character (as is text that doesn't start with a name
@@ -229,7 +230,15 @@ impl<'l> State<'l> {
         let end = run.advance(&s[i..i + len]);
         let error = |pos, kind| Err(XmlError::NotWellFormed { pos, kind,
             reason: "non-whitespace text outside the root element".into() });
-        match s[i + len..].chars().next() {
+        let rest = &s[i + len..];
+        match rest.chars().next() {
+            // Punctuation libexpat reads as a token of a declaration: a
+            // syntax error here. A `)` is one only with an occurrence mark.
+            Some(']' | '[' | '(' | '|' | ',' | '>') if len == 0 => error(run, ErrorKind::Syntax),
+            Some(')') if len == 0 => match rest[1..].chars().next() {
+                Some('*' | '+' | '?') => error(run, ErrorKind::Syntax),
+                _ => error(run.advance(")"), ErrorKind::InvalidToken),
+            },
             _ if len == 0 => error(run, ErrorKind::InvalidToken),
             None => {
                 self.pending_stray = Some(run);
@@ -824,6 +833,7 @@ impl<'a> Parser<'a> {
             }
             let start = self.lexer.here();
             self.state.last_pos = start;
+            self.lexer.set_in_content(self.state.in_content());
             match self.lexer.next_raw()? {
                 Some(tok) => {
                     self.state.span = TokenSpan { start, end: self.lexer.here() };

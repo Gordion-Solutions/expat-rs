@@ -57,6 +57,10 @@ pub struct Lexer<'a> {
     /// An empty attribute list to fill for the next start tag (see
     /// `token::recycle`).
     spare_attrs: Vec<Attr<'a>>,
+    /// Text here is character data, in which `]]>` is not allowed (§2.4);
+    /// false outside the root element, where text is not character data
+    /// (and is reported as such by the parser).
+    in_content: bool,
 }
 
 /// Line and column for attributes' positions.
@@ -109,6 +113,7 @@ impl<'a> Lexer<'a> {
             starts_after_cr: false,
             lines: None,
             spare_attrs: Vec::new(),
+            in_content: true,
         }
     }
 
@@ -166,6 +171,7 @@ impl<'a> Lexer<'a> {
             starts_after_cr: false,
             lines: None,
             spare_attrs: Vec::new(),
+            in_content: true,
         }
     }
 
@@ -350,6 +356,11 @@ impl<'a> Lexer<'a> {
                 None
             }
         }
+    }
+
+    /// Whether text from here on is character data (see `in_content`).
+    pub(crate) fn set_in_content(&mut self, in_content: bool) {
+        self.in_content = in_content;
     }
 
     /// Take back an attribute list for the next start tag to fill.
@@ -925,6 +936,10 @@ impl<'a> Lexer<'a> {
             Some((offset, _)) if offset >= start => offset,
             _ => usize::MAX,
         };
+        if !self.in_content {
+            self.skip_to_any3(stop, *b"<&&");
+            return Ok(Token::Text(self.slice(start)));
+        }
         while self.skip_to_any3(stop, *b"<&]") == Some(b']') {
             // Per §2.4: `]]>` MUST NOT occur in character data. Text before
             // it is returned first, so any earlier error is reported first.
