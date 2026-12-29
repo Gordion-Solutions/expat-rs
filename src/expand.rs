@@ -97,7 +97,7 @@ pub(crate) struct Expander<'e, 'l> {
     /// Entities open in content, outermost first: see [`Expander::step`].
     pub frames: Vec<Frame>,
     /// Entities being expanded in an attribute value, inside those.
-    stack: Vec<String>,
+    stack: Vec<&'e str>,
     /// Events produced by expanding content entities, in document order,
     /// each with the replacement text it came from (`None` for the
     /// reference being checked itself: an entity not read).
@@ -141,8 +141,8 @@ impl<'e, 'l> Expander<'e, 'l> {
     }
 
     /// The names of the entities being expanded, outermost first.
-    fn open_names(&self) -> impl Iterator<Item = &String> {
-        self.frames.iter().map(|f| &f.name).chain(&self.stack)
+    fn open_names(&self) -> impl Iterator<Item = &str> {
+        self.frames.iter().map(|f| f.name.as_str()).chain(self.stack.iter().copied())
     }
 
     /// Event attributes for a start tag of `element`: values normalised
@@ -223,7 +223,11 @@ impl<'e, 'l> Expander<'e, 'l> {
     /// whose replacement text this is, for error messages.
     fn normalize_into(&mut self, text: &str, out: &mut String, entity: Option<&str>) -> Result<()> {
         let push_text = |out: &mut String, s: &str| {
-            out.extend(s.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }));
+            if s.contains(['\t', '\n', '\r']) {
+                out.extend(s.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }));
+            } else {
+                out.push_str(s);
+            }
         };
         let mut rest = text;
         let mut nth = 0;
@@ -260,19 +264,20 @@ impl<'e, 'l> Expander<'e, 'l> {
             out.push_str(text);
             return Ok(());
         }
-        let text = match self.table.get(name) {
+        let table = self.table;
+        let (stored, text) = match table.get_named(name) {
             None => return self.undeclared(name),
-            Some(EntityDef::External { unparsed: true, .. }) => {
+            Some((_, EntityDef::External { unparsed: true, .. })) => {
                 return Err(self.error(ErrorKind::BinaryEntityRef, format!("reference to unparsed entity {name:?} in attribute value")));
             }
-            Some(EntityDef::External { .. }) => {
+            Some((_, EntityDef::External { .. })) => {
                 return Err(self.error(ErrorKind::AttributeExternalEntityRef, format!(
                     "reference to external entity {name:?} in attribute value (No External Entity References)")));
             }
-            Some(EntityDef::Internal(text)) => text,
+            Some((stored, EntityDef::Internal(text))) => (stored, text),
         };
         self.enter(name, text.len())?;
-        self.stack.push(name.to_string());
+        self.stack.push(stored);
         if text.contains('<') {
             return Err(self.error(ErrorKind::InvalidToken, format!("entity {name:?} puts '<' in an attribute value")));
         }
@@ -288,15 +293,18 @@ impl<'e, 'l> Expander<'e, 'l> {
     /// reference as written in the replacement text it is in, or `None` for
     /// a reference in the document.
     pub fn check_content_entity(&mut self, name: &str, raw: Option<&str>) -> Result<()> {
-        let raw: EntityRaw = raw.map(Arc::from);
+        // The reference as written, for the events that are the reference
+        // itself (not those from an internal entity's text, which carry
+        // that text): copied only for them.
+        let raw = || -> EntityRaw { raw.map(Arc::from) };
         if let Some(text) = builtin_entity(name) {
-            self.events.push((Event::Text(Cow::Borrowed(text)), raw));
+            self.events.push((Event::Text(Cow::Borrowed(text)), raw()));
             return Ok(());
         }
         match self.table.get(name) {
             None => {
                 self.undeclared(name)?;
-                self.events.push((Event::SkippedEntity(Cow::Owned(name.to_string())), raw));
+                self.events.push((Event::SkippedEntity(Cow::Owned(name.to_string())), raw()));
                 Ok(())
             }
             Some(EntityDef::External { unparsed: true, .. }) => {
@@ -320,12 +328,12 @@ impl<'e, 'l> Expander<'e, 'l> {
                         Some(document) => {
                             // Reported for the caller to read, unless that
                             // would read an entity from inside itself.
-                            if document.open.iter().chain(self.open_names()).any(|open| open == name) {
+                            if document.open.iter().map(String::as_str).chain(self.open_names()).any(|open| open == name) {
                                 return Err(self.error(ErrorKind::RecursiveEntityRef, format!(
                                     "entity {name:?} refers to itself (No Recursion)")));
                             }
                             let mut open = document.open.to_vec();
-                            open.extend(self.open_names().cloned());
+                            open.extend(self.open_names().map(str::to_string));
                             open.push(name.to_string());
                             let context = document.context(name.to_string(), open);
                             self.events.push((Event::ExternalEntityRef {
@@ -333,12 +341,12 @@ impl<'e, 'l> Expander<'e, 'l> {
                                 system_id: Cow::Owned(system_id.clone()),
                                 public_id: public_id.clone().map(Cow::Owned),
                                 context,
-                            }, raw));
+                            }, raw()));
                             Ok(())
                         }
                         None => {
                             // Not read (§4.4.3).
-                            self.events.push((Event::SkippedEntity(Cow::Owned(name.to_string())), raw));
+                            self.events.push((Event::SkippedEntity(Cow::Owned(name.to_string())), raw()));
                             Ok(())
                         }
                     },
