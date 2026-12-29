@@ -561,6 +561,9 @@ impl<'l> StreamParser<'l> {
                     self.state.cr_before_token = self.cr_before(start.byte_offset);
                     self.state.direct_bytes = (base.byte_offset + end.byte_offset) as u64;
                     self.state.handle(tok, dtd, &mut out).map_err(|e| e.resolve(&lines))?;
+                    if self.state.spare_attrs.capacity() != 0 {
+                        lexer.give_attrs(std::mem::take(&mut self.state.spare_attrs));
+                    }
                     // An entity reference's replacement text is delivered
                     // as it is read.
                     loop {

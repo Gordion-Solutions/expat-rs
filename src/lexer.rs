@@ -54,6 +54,9 @@ pub struct Lexer<'a> {
     /// Line and column for the public API, made when first needed: the
     /// lexer itself tracks byte offsets only (see [`crate::lines`]).
     lines: Option<LineMap<'a>>,
+    /// An empty attribute list to fill for the next start tag (see
+    /// `token::recycle`).
+    spare_attrs: Vec<Attr<'a>>,
 }
 
 /// Line and column for attributes' positions.
@@ -105,6 +108,7 @@ impl<'a> Lexer<'a> {
             in_cdata: false,
             starts_after_cr: false,
             lines: None,
+            spare_attrs: Vec::new(),
         }
     }
 
@@ -161,6 +165,7 @@ impl<'a> Lexer<'a> {
             in_cdata: false,
             starts_after_cr: false,
             lines: None,
+            spare_attrs: Vec::new(),
         }
     }
 
@@ -344,6 +349,13 @@ impl<'a> Lexer<'a> {
                 self.advance_to(limit);
                 None
             }
+        }
+    }
+
+    /// Take back an attribute list for the next start tag to fill.
+    pub(crate) fn give_attrs(&mut self, list: Vec<Attr<'_>>) {
+        if list.capacity() > self.spare_attrs.capacity() {
+            self.spare_attrs = crate::token::recycle(list);
         }
     }
 
@@ -728,7 +740,7 @@ impl<'a> Lexer<'a> {
         debug_assert_eq!(self.current(), Some(b'<'));
         self.bump(); // <
         let name = self.scan_name()?;
-        let mut attributes = Vec::new();
+        let mut attributes = std::mem::take(&mut self.spare_attrs);
         loop {
             // §3.1 [Production 40]: STag ::= '<' Name (S Attribute)* S? '>'
             let had_space = self.skip_whitespace();

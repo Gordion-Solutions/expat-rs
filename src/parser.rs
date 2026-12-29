@@ -77,6 +77,9 @@ impl NameStack {
 
 /// Parser state that outlives any one token or piece of input.
 pub(crate) struct State<'l> {
+    /// The last start tag's attribute list, emptied, for the lexer to
+    /// reuse (see `Lexer::give_attrs`).
+    pub(crate) spare_attrs: Vec<crate::token::Attr<'static>>,
     stack: NameStack,
     phase: Phase,
     saw_xmldecl: bool,
@@ -157,6 +160,7 @@ pub(crate) struct State<'l> {
 impl<'l> State<'l> {
     pub fn new() -> Self {
         Self {
+            spare_attrs: Vec::new(),
             stack: NameStack::default(),
             phase: Phase::Prolog,
             saw_xmldecl: false,
@@ -599,16 +603,18 @@ impl<'l> State<'l> {
                 self.in_subset = None;
                 self.emit(Event::EndDoctype, out)
             }
-            Token::StartTag { name, attributes } => {
+            Token::StartTag { name, attributes: attrs } => {
                 self.start_element_allowed()?;
-                let attributes = self.attributes(name, &attributes)?;
+                let attributes = self.attributes(name, &attrs)?;
+                self.spare_attrs = crate::token::recycle(attrs);
                 self.phase = Phase::Body;
                 self.stack.push(name);
                 self.emit(Event::StartElement { name: Cow::Borrowed(name), namespace: None, attributes }, out)
             }
-            Token::EmptyTag { name, attributes } => {
+            Token::EmptyTag { name, attributes: attrs } => {
                 self.start_element_allowed()?;
-                let attributes = self.attributes(name, &attributes)?;
+                let attributes = self.attributes(name, &attrs)?;
+                self.spare_attrs = crate::token::recycle(attrs);
                 self.phase = Phase::Body;
                 self.stack.push(name);
                 self.emit(Event::StartElement { name: Cow::Borrowed(name), namespace: None, attributes }, out)?;
@@ -824,6 +830,9 @@ impl<'a> Parser<'a> {
                     self.state.direct_bytes = self.lexer.here().byte_offset as u64;
                     let dtd = self.lexer.take_dtd();
                     self.state.handle(tok, dtd, &mut self.out)?;
+                    if self.state.spare_attrs.capacity() != 0 {
+                        self.lexer.give_attrs(std::mem::take(&mut self.state.spare_attrs));
+                    }
                 }
                 None => {
                     self.state.finish()?;
