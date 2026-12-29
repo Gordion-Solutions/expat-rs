@@ -221,6 +221,21 @@ enum Status {
 struct NameTable {
     plain: HashMap<Box<str>, Rc<CStr>>,
     by_uri: HashMap<Box<str>, HashMap<Box<str>, Rc<CStr>>>,
+    /// Names in no namespace looked up lately, by a cheap hash of the
+    /// name, in front of `plain`: a document repeats a few names. Such a
+    /// name is reported as written, so the entry is the name itself, shared
+    /// with the table. Colliding names just miss and go to the table (whose
+    /// hashing resists chosen collisions), costing a comparison more.
+    recent: Vec<Option<Rc<CStr>>>,
+}
+
+const RECENT_SLOTS: usize = 64;
+
+/// The slot in `NameTable::recent` for `qname`.
+fn recent_slot(qname: &str) -> usize {
+    let b = qname.as_bytes();
+    let (first, last) = (b.first().copied().unwrap_or(0), b.last().copied().unwrap_or(0));
+    (b.len().wrapping_mul(31) ^ usize::from(first).wrapping_mul(7) ^ usize::from(last)) % RECENT_SLOTS
 }
 
 /// A start tag's attributes as C strings, kept between tags so each
@@ -873,6 +888,10 @@ fn is_uri_char(c: u8) -> bool {
 }
 
 fn is_source(text: &str, raw: &str) -> bool {
+    // Usually the text is the source itself.
+    if std::ptr::eq(text, raw) {
+        return true;
+    }
     if raw.contains('\r') {
         raw.replace("\r\n", "\n").replace('\r', "\n") == text
     } else {
@@ -1082,6 +1101,45 @@ fn past(p: Position, s: &str) -> Position {
     at_offset(p.byte_offset + s.len())
 }
 
+/// The number of characters in `s`, and of those beyond U+FFFF, from its
+/// bytes eight at a time: every byte but a continuation byte starts a
+/// character, and a lead byte from 0xF0 one beyond U+FFFF.
+fn utf8_counts(s: &str) -> (usize, usize) {
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    let chunks = s.as_bytes().chunks_exact(8);
+    let rest = chunks.remainder();
+    let (mut continuations, mut beyond) = (0, 0);
+    for c in chunks {
+        let v = u64::from_ne_bytes(c.try_into().expect("eight bytes"));
+        continuations += (v & !(v << 1) & HIGHS).count_ones() as usize;
+        beyond += (v & (v << 1) & (v << 2) & (v << 3) & HIGHS).count_ones() as usize;
+    }
+    continuations += rest.iter().filter(|&&b| b & 0xC0 == 0x80).count();
+    beyond += rest.iter().filter(|&&b| b >= 0xF0).count();
+    (s.len() - continuations, beyond)
+}
+
+/// The offset of the first `\n` or `\r` in `bytes`, eight bytes at a time.
+fn line_end(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    // The top bit of each byte equal to `b`, exactly.
+    let eq = |v: u64, b: u8| {
+        let x = v ^ (ONES * u64::from(b));
+        !(((x & !HIGHS) + !HIGHS) | x) & HIGHS
+    };
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let v = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("eight bytes"));
+        let m = eq(v, b'\n') | eq(v, b'\r');
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    bytes[i..].iter().position(|&b| b == b'\n' || b == b'\r').map(|j| i + j)
+}
+
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
 }
@@ -1119,7 +1177,30 @@ impl Shim {
             return self.expanded_name(qname, namespace).into();
         };
         // Only a namespace parser expands names with the URI.
-        let table = match namespace.filter(|_| self.ns_sep.is_some()) {
+        let namespace = namespace.filter(|_| self.ns_sep.is_some());
+        if namespace.is_some() {
+            return self.name_in_tables(&mut names, qname, namespace);
+        }
+        let slot = recent_slot(qname);
+        if let Some(Some(name)) = names.recent.get(slot) {
+            if name.to_bytes() == qname.as_bytes() {
+                return name.clone();
+            }
+        }
+        let name = self.name_in_tables(&mut names, qname, None);
+        // (A name with a NUL, which XML doesn't allow, is not kept.)
+        if name.to_bytes() == qname.as_bytes() {
+            if names.recent.is_empty() {
+                names.recent.resize(RECENT_SLOTS, None);
+            }
+            names.recent[slot] = Some(name.clone());
+        }
+        name
+    }
+
+    /// `name_of` through the tables.
+    fn name_in_tables(&self, names: &mut NameTable, qname: &str, namespace: Option<&str>) -> Rc<CStr> {
+        let table = match namespace {
             None => &mut names.plain,
             Some(uri) => {
                 if !names.by_uri.contains_key(uri) {
@@ -1919,7 +2000,7 @@ impl Shim {
             let (mut at, mut piece_start, mut i) = ((start, start_input), 0, 0);
             while i < bytes.len() {
                 if bytes[i] != b'\n' && bytes[i] != b'\r' {
-                    i += 1;
+                    i += line_end(&bytes[i..]).unwrap_or(bytes.len() - i);
                     continue;
                 }
                 if piece_start < i {
@@ -1980,9 +2061,10 @@ impl Shim {
     /// in the single-byte encodings libexpat converts, else its length.
     fn input_len(&self, s: &str) -> usize {
         if self.utf16.get() {
-            s.chars().map(|c| if c as u32 > 0xFFFF { 4 } else { 2 }).sum()
+            let (chars, beyond) = utf8_counts(s);
+            2 * chars + 2 * beyond
         } else if self.chunk_text.get() {
-            s.chars().count()
+            utf8_counts(s).0
         } else {
             s.len()
         }
@@ -2763,5 +2845,35 @@ mod feature_tests {
         let limits = expat_rs::AmplificationLimits::default();
         assert_eq!(BLAP_MAX_AMP as f64, limits.maximum_factor as f64);
         assert_eq!(BLAP_ACT_THRES as u64, limits.activation_threshold);
+    }
+}
+
+#[cfg(test)]
+mod line_end_tests {
+    #[test]
+    fn utf8_counts_match_counting_characters() {
+        let alphabet = ["a", "é", "漢", "𝄞", "\u{7F}", "\u{80}"];
+        let n = alphabet.len();
+        for len in 0..=12u32 {
+            for mut code in 0..n.pow(len.min(6)) {
+                let s: String = (0..len).map(|_| { let c = alphabet[code % n]; code /= n; c }).collect();
+                let want = (s.chars().count(), s.chars().filter(|&c| c as u32 > 0xFFFF).count());
+                assert_eq!(super::utf8_counts(&s), want, "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn line_end_finds_the_first_line_end() {
+        let alphabet = [b'a', b'\n', b'\r', 0x0A ^ 0x80, 0x0D ^ 0x80, 0xFF, 0x00, 0x8A];
+        for len in 0..20usize {
+            for seed in 0..500u32 {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| alphabet[(seed.wrapping_mul(2_654_435_761).rotate_left(i as u32 * 3) as usize) % alphabet.len()])
+                    .collect();
+                let plain = bytes.iter().position(|&b| b == b'\n' || b == b'\r');
+                assert_eq!(super::line_end(&bytes), plain, "{bytes:?}");
+            }
+        }
     }
 }
