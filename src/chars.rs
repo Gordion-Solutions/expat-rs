@@ -109,20 +109,24 @@ pub(crate) fn first_invalid_char(s: &str) -> Option<(usize, char)> {
     // than TAB, LF and CR (single bytes), and U+FFFE / U+FFFF (EF BF BE,
     // EF BF BF). Surrogates can't occur in a Rust string.
     let bytes = s.as_bytes();
-    let mut i = 0;
-    // Tight search for candidates (any C0 control, or 0xEF), then check.
-    while let Some(k) = bytes[i..].iter().position(|&b| b < 0x20 || b == 0xEF) {
-        i += k;
-        match bytes[i] {
-            b @ 0x00..=0x1F if !matches!(b, b'\t' | b'\n' | b'\r') => return Some((i, b as char)),
-            0xEF if bytes.get(i + 1) == Some(&0xBF) && matches!(bytes.get(i + 2), Some(0xBE | 0xBF)) => {
-                return Some((i, if bytes[i + 2] == 0xBE { '\u{FFFE}' } else { '\u{FFFF}' }));
-            }
-            _ => {}
+    let check = |i: usize| match bytes[i] {
+        b @ 0x00..=0x1F if !matches!(b, b'\t' | b'\n' | b'\r') => Some((i, b as char)),
+        0xEF if bytes.get(i + 1) == Some(&0xBF) && matches!(bytes.get(i + 2), Some(0xBE | 0xBF)) => {
+            Some((i, if bytes[i + 2] == 0xBE { '\u{FFFE}' } else { '\u{FFFF}' }))
         }
-        i += 1;
+        _ => None,
+    };
+    // Eight bytes at a time; only a word with a candidate (any C0 control,
+    // or 0xEF) is looked at byte by byte.
+    let (words, rest) = crate::swar::words(bytes);
+    for (n, v) in words.enumerate() {
+        if crate::swar::has_less(v, 0x20) | crate::swar::has_byte(v, 0xEF) != 0 {
+            if let Some(found) = (n * 8..n * 8 + 8).find_map(check) {
+                return Some(found);
+            }
+        }
     }
-    None
+    (bytes.len() - rest.len()..bytes.len()).find_map(check)
 }
 
 /// Decode the body of a character reference per §4.1 [Production 66]:
@@ -154,4 +158,26 @@ pub(crate) fn decode_char_ref(body: &str) -> std::result::Result<char, (ErrorKin
         return Err(bad(format!("character reference '&#{body};' = U+{n:04X} is not a legal XML Char (§2.2)")));
     }
     Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_invalid_char;
+
+    /// The word-at-a-time scan finds the same character as a plain one,
+    /// wherever it falls relative to the eight-byte words.
+    #[test]
+    fn first_invalid_char_at_every_offset() {
+        let plain = |s: &str| s.char_indices().find(|&(_, c)| !super::is_xml_char(c));
+        for len in 0..40 {
+            for at in 0..=len {
+                for bad in ["\u{1}", "\u{1F}", "\u{FFFE}", "\u{FFFF}", "\t", "\n", "\r", "\u{EFFF}", "\u{FFFD}", "é"] {
+                    let s = format!("{}{bad}{}", "a".repeat(at), "b".repeat(len - at));
+                    assert_eq!(first_invalid_char(&s), plain(&s), "{s:?}");
+                    let s = format!("{}\u{1}{bad}", "\n".repeat(at));
+                    assert_eq!(first_invalid_char(&s), plain(&s), "{s:?}");
+                }
+            }
+        }
+    }
 }

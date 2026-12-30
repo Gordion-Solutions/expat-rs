@@ -139,6 +139,7 @@ mod lexer;
 mod namespaces;
 mod parser;
 mod stream;
+mod swar;
 mod token;
 
 pub use chars::Edition;
