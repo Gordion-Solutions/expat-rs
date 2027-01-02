@@ -12,7 +12,7 @@
 use super::Lexer;
 use crate::entities::{expand_char_refs, Dtd, DtdDecl, EntityDef};
 use crate::event::{ContentKind, ContentModel, ContentNode, Quantifier};
-use crate::error::{ErrorKind, Result, XmlError};
+use crate::error::{ErrorKind, Position, Result, XmlError};
 use crate::event::normalize_newlines;
 use crate::token::Token;
 
@@ -299,7 +299,6 @@ impl<'a> Lexer<'a> {
                 return Err(self.eof_or_not_wf("attribute-list declaration",
                                               "whitespace required before attribute definition"));
             }
-            let pos = self.pos;
             let name = self.scan_name()?;
             self.require_whitespace("after attribute name")?;
             let type_start = self.pos.byte_offset;
@@ -307,7 +306,12 @@ impl<'a> Lexer<'a> {
             let att_type = libexpat_att_type(self.slice(type_start));
             self.require_whitespace("after attribute type")?;
             let required = self.at_literal(b"#REQUIRED") || self.at_literal(b"#FIXED");
-            let default = self.scan_default_decl()?.map(str::to_string);
+            // Errors in the default are reported at its literal, as
+            // libexpat reports them.
+            let (default, pos) = match self.scan_default_decl()? {
+                Some((value, at)) => (Some(value.to_string()), at),
+                None => (None, self.pos),
+            };
             self.dtd.decls.push(DtdDecl::AttDef {
                 element: element.to_string(), name: name.to_string(), att_type, required, cdata, default, pos,
             });
@@ -370,14 +374,16 @@ impl<'a> Lexer<'a> {
     ///
     /// Returns the default value as written, or `None` for #REQUIRED and
     /// #IMPLIED.
-    fn scan_default_decl(&mut self) -> Result<Option<&'a str>> {
+    /// The default value, as written, and where its literal starts.
+    fn scan_default_decl(&mut self) -> Result<Option<(&'a str, Position)>> {
         if self.try_literal(b"#REQUIRED") || self.try_literal(b"#IMPLIED") {
             return Ok(None);
         }
         if self.try_literal(b"#FIXED") {
             self.require_whitespace("after #FIXED")?;
         }
-        self.scan_attr_value().map(Some)
+        let at = self.pos;
+        self.scan_attr_value().map(|value| Some((value, at)))
     }
 
     /// §4.2 [Productions 70–74, 76]:
@@ -596,7 +602,6 @@ impl<'a> Lexer<'a> {
     /// Advance past `n` ASCII bytes already matched by the caller.
     fn advance_ascii(&mut self, n: usize) {
         self.pos.byte_offset += n;
-        self.pos.column += n as u32;
     }
 
     /// Whether a keyword (not a prefix of a longer name) starts here.

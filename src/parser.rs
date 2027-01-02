@@ -20,15 +20,37 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::chars::{is_name_char, Edition};
+use crate::chars::{is_name_char, is_name_start_char, Edition};
 use crate::external::{ContextSource, EntityContext};
 use crate::entities::{AmplificationLimits, AttDecl, AttlistTable, Dtd, DtdDecl, EntityDef, EntityTable, ExpansionLimits};
 use crate::error::{ErrorKind, Position, Result, XmlError};
-use crate::event::{normalize_newlines, Attribute, EntityRaw, Event, Located, Span};
+use crate::event::{normalize_newlines, Attribute, EntityRaw, Event, Located, Positions, Span, TokenSpan};
+use crate::lines::LineMap;
 
-/// Events produced while handling a token, each with its span.
-/// Events produced, with where they came from (see [`Located`]).
-pub(crate) type Out<'t> = VecDeque<(Event<'t>, Span, EntityRaw)>;
+/// Where events go as they are produced, each with its span and the
+/// replacement text it came from (see [`Located`]): to the caller at once
+/// when streaming, as libexpat calls its handlers, or into a queue for
+/// [`Parser`] to return one at a time.
+pub(crate) trait Sink<'t> {
+    fn event(&mut self, event: Event<'t>, span: TokenSpan, entity_raw: EntityRaw);
+    /// How many events have been delivered so far.
+    fn delivered(&self) -> usize;
+}
+
+/// Events queued for [`Parser`].
+pub(crate) type Queue<'t> = VecDeque<(Event<'t>, TokenSpan, EntityRaw)>;
+
+impl<'t> Sink<'t> for Queue<'t> {
+    fn event(&mut self, event: Event<'t>, span: TokenSpan, entity_raw: EntityRaw) {
+        self.push_back((event, span, entity_raw));
+    }
+    fn delivered(&self) -> usize {
+        self.len()
+    }
+}
+
+/// The sink handling a token delivers to.
+pub(crate) type Out<'s, 't> = dyn Sink<'t> + 's;
 use crate::expand::{ExpandSettings, Expander, ExternalLoader, Frame};
 use crate::lexer::Lexer;
 use crate::namespaces::Namespaces;
@@ -76,6 +98,9 @@ impl NameStack {
 
 /// Parser state that outlives any one token or piece of input.
 pub(crate) struct State<'l> {
+    /// The last start tag's attribute list, emptied, for the lexer to
+    /// reuse (see `Lexer::give_attrs`).
+    pub(crate) spare_attrs: Vec<crate::token::Attr<'static>>,
     stack: NameStack,
     phase: Phase,
     saw_xmldecl: bool,
@@ -87,7 +112,7 @@ pub(crate) struct State<'l> {
     pub(crate) cr_before_token: bool,
     /// Span attached to the events being emitted: the token being handled,
     /// or the internal-subset declaration being processed.
-    pub span: Span,
+    pub span: TokenSpan,
     /// Entities declared by `<!ENTITY ...>` in the DOCTYPE internal subset.
     pub(crate) entities: Arc<EntityTable>,
     /// Attribute types and defaults from `<!ATTLIST>` declarations.
@@ -146,7 +171,7 @@ pub(crate) struct State<'l> {
     /// `step_entity`), for the reference at `frame_pos`, whose span is
     /// `frame_span`; `frame_bytes` is how much it has brought in so far.
     frames: Vec<Frame>,
-    frame_span: Span,
+    frame_span: TokenSpan,
     frame_pos: Position,
     frame_bytes: usize,
     /// The expander's event buffer, kept between steps for its capacity.
@@ -156,13 +181,14 @@ pub(crate) struct State<'l> {
 impl<'l> State<'l> {
     pub fn new() -> Self {
         Self {
+            spare_attrs: Vec::new(),
             stack: NameStack::default(),
             phase: Phase::Prolog,
             saw_xmldecl: false,
             saw_doctype: false,
             last_pos: Position::start(),
             cr_before_token: false,
-            span: Span { start: Position::start(), end: Position::start() },
+            span: TokenSpan::START,
             entities: Arc::new(EntityTable::new()),
             attlists: Arc::new(AttlistTable::default()),
             edition: Edition::default(),
@@ -186,7 +212,7 @@ impl<'l> State<'l> {
             direct_bytes: 0,
             expanded_bytes_total: 0,
             frames: Vec::new(),
-            frame_span: Span { start: Position::start(), end: Position::start() },
+            frame_span: TokenSpan::START,
             frame_pos: Position::start(),
             frame_bytes: 0,
             entity_events: Vec::new(),
@@ -212,7 +238,8 @@ impl<'l> State<'l> {
     /// after the root element, an invalid token before it (as libexpat
     /// classifies them).
     /// Text other than whitespace before the root, starting at `s[i..]`.
-    /// libexpat reads a run of name characters there as a name: one ended
+    /// libexpat reads it as declaration tokens: punctuation that is one is
+    /// a syntax error, and a run of name characters is a name: one ended
     /// by whitespace, the end of input or one of `>?[%)|,*+` is a syntax
     /// error at its start, one ended by anything else an invalid token at
     /// that character (as is text that doesn't start with a name
@@ -224,7 +251,15 @@ impl<'l> State<'l> {
         let end = run.advance(&s[i..i + len]);
         let error = |pos, kind| Err(XmlError::NotWellFormed { pos, kind,
             reason: "non-whitespace text outside the root element".into() });
-        match s[i + len..].chars().next() {
+        let rest = &s[i + len..];
+        match rest.chars().next() {
+            // Punctuation libexpat reads as a token of a declaration: a
+            // syntax error here. A `)` is one only with an occurrence mark.
+            Some(']' | '[' | '(' | '|' | ',' | '>') if len == 0 => error(run, ErrorKind::Syntax),
+            Some(')') if len == 0 => match rest[1..].chars().next() {
+                Some('*' | '+' | '?') => error(run, ErrorKind::Syntax),
+                _ => error(run.advance(")"), ErrorKind::InvalidToken),
+            },
             _ if len == 0 => error(run, ErrorKind::InvalidToken),
             None => {
                 self.pending_stray = Some(run);
@@ -233,6 +268,29 @@ impl<'l> State<'l> {
             Some(c) if matches!(c, ' ' | '\t' | '\r' | '\n') || ">?[%)|,*+".contains(c) => error(run, ErrorKind::Syntax),
             Some(_) => error(end, ErrorKind::InvalidToken),
         }
+    }
+
+    /// With namespace processing, the tag's names must be QNames (§3 of
+    /// Namespaces in XML). As libexpat checks them, as the tag is read:
+    /// before anything about the tag is reported, and at the character
+    /// that breaks the rule.
+    fn check_qnames(&self, element: &str, attrs: &[crate::token::Attr<'_>]) -> Result<()> {
+        if self.namespaces.is_none() {
+            return Ok(());
+        }
+        let bad = |what: &str, name: &str, at: usize| match qname_error_at(name, self.edition) {
+            Some(i) => Err(XmlError::NotWellFormed {
+                pos: Position { byte_offset: at + i, ..self.last_pos },
+                kind: ErrorKind::InvalidToken,
+                reason: format!("{what} name {name:?} is not a valid QName"),
+            }),
+            None => Ok(()),
+        };
+        bad("element", element, self.last_pos.byte_offset + 1)?;
+        for a in attrs {
+            bad("attribute", a.name, a.pos.byte_offset)?;
+        }
+        Ok(())
     }
 
     /// Whether parsing is still before the root element.
@@ -307,16 +365,16 @@ impl<'l> State<'l> {
     }
 
     /// Deliver an event, through namespace processing if it is enabled.
-    fn emit<'t>(&mut self, event: Event<'t>, out: &mut Out<'t>) -> Result<()> {
+    fn emit<'t>(&mut self, event: Event<'t>, out: &mut Out<'_, 't>) -> Result<()> {
         self.emit_from(event, None, out)
     }
 
     /// Deliver an event from an entity's replacement text (`entity_raw`, see
     /// [`Located::entity_raw`]), or from the document if `None`.
-    fn emit_from<'t>(&mut self, event: Event<'t>, entity_raw: EntityRaw, out: &mut Out<'t>) -> Result<()> {
+    fn emit_from<'t>(&mut self, event: Event<'t>, entity_raw: EntityRaw, out: &mut Out<'_, 't>) -> Result<()> {
         match &mut self.namespaces {
             Some(ns) => ns.process(event, self.span, entity_raw, self.last_pos, out)?,
-            None => out.push_back((event, self.span, entity_raw)),
+            None => out.event(event, self.span, entity_raw),
         }
         Ok(())
     }
@@ -329,7 +387,7 @@ impl<'l> State<'l> {
 
     /// Run `f` on an expander holding the open entities, then deliver the
     /// events it produced and account for what it brought in.
-    fn expand<'t>(&mut self, f: impl FnOnce(&mut Expander<'_, 'l>) -> Result<()>, out: &mut Out<'t>) -> Result<()> {
+    fn expand<'t>(&mut self, f: impl FnOnce(&mut Expander<'_, 'l>) -> Result<()>, out: &mut Out<'_, 't>) -> Result<()> {
         let frames = std::mem::take(&mut self.frames);
         let events = std::mem::take(&mut self.entity_events);
         let mut x = self.expander();
@@ -349,7 +407,7 @@ impl<'l> State<'l> {
 
     /// Expand the open entities by one token, if any are open: drivers call
     /// this until it returns `false` before reading more of the document.
-    pub(crate) fn step_entity<'t>(&mut self, out: &mut Out<'t>) -> Result<bool> {
+    pub(crate) fn step_entity<'t>(&mut self, out: &mut Out<'_, 't>) -> Result<bool> {
         if self.frames.is_empty() {
             return Ok(false);
         }
@@ -388,7 +446,7 @@ impl<'l> State<'l> {
 
     /// Act on one item of the internal subset (§5.1), delivering the events
     /// for what it contains.
-    fn process_dtd<'t>(&mut self, dtd: Dtd, raw: &str, out: &mut Out<'t>) -> Result<()> {
+    fn process_dtd<'t>(&mut self, dtd: Dtd, raw: &str, out: &mut Out<'_, 't>) -> Result<()> {
         // Parameter entities are not read yet, so per §5.1 entity and
         // attribute-list declarations after an unread one are not
         // processed, unless the document is standalone="yes", when they
@@ -396,7 +454,7 @@ impl<'l> State<'l> {
         let standalone = self.standalone == Some(true);
         let item_span = self.span;
         for (decl, (start, end)) in dtd.decls.into_iter().zip(dtd.spans) {
-            self.span = Span { start, end };
+            self.span = TokenSpan { start, end };
             match decl {
                 DtdDecl::PeRef(name) => {
                     self.dtd_pe_refs = true;
@@ -456,7 +514,8 @@ impl<'l> State<'l> {
                         Some(raw) => {
                             let mut x = self.expander();
                             x.pos = pos;
-                            Some(x.attr_value(&raw, cdata)?.into_owned())
+                            let inside = Position { byte_offset: pos.byte_offset + 1, ..pos };
+                            Some(x.attr_value_at(&raw, cdata, inside)?.into_owned())
                         }
                         None => None,
                     };
@@ -519,7 +578,7 @@ impl<'l> State<'l> {
 
     /// Handle one token, delivering its events to `out`. `dtd` holds the
     /// declarations the lexer recorded while tokenising a DOCTYPE token.
-    pub fn handle<'t>(&mut self, tok: Token<'t>, dtd: Dtd, out: &mut Out<'t>) -> Result<()> {
+    pub fn handle<'t>(&mut self, tok: Token<'t>, dtd: Dtd, out: &mut Out<'_, 't>) -> Result<()> {
         if self.pending_stray.is_some() {
             // The run of name characters was followed by markup ('<' or
             // '&'), reported where that starts: where this token starts.
@@ -579,11 +638,11 @@ impl<'l> State<'l> {
                 self.emit(Event::EndDoctype, out)
             }
             Token::SubsetDecl(raw) => {
-                let before = out.len();
+                let before = out.delivered();
                 self.process_dtd(dtd, raw, out)?;
                 // A declaration nothing else reports, so the events' source
                 // text still covers the document (see outside_whitespace).
-                if out.len() == before && self.outside_whitespace {
+                if out.delivered() == before && self.outside_whitespace {
                     self.emit(Event::OtherDecl(Cow::Borrowed(raw)), out)?;
                 }
                 Ok(())
@@ -598,16 +657,20 @@ impl<'l> State<'l> {
                 self.in_subset = None;
                 self.emit(Event::EndDoctype, out)
             }
-            Token::StartTag { name, attributes } => {
+            Token::StartTag { name, attributes: attrs } => {
                 self.start_element_allowed()?;
-                let attributes = self.attributes(name, &attributes)?;
+                self.check_qnames(name, &attrs)?;
+                let attributes = self.attributes(name, &attrs)?;
+                self.spare_attrs = crate::token::recycle(attrs);
                 self.phase = Phase::Body;
                 self.stack.push(name);
                 self.emit(Event::StartElement { name: Cow::Borrowed(name), namespace: None, attributes }, out)
             }
-            Token::EmptyTag { name, attributes } => {
+            Token::EmptyTag { name, attributes: attrs } => {
                 self.start_element_allowed()?;
-                let attributes = self.attributes(name, &attributes)?;
+                self.check_qnames(name, &attrs)?;
+                let attributes = self.attributes(name, &attrs)?;
+                self.spare_attrs = crate::token::recycle(attrs);
                 self.phase = Phase::Body;
                 self.stack.push(name);
                 self.emit(Event::StartElement { name: Cow::Borrowed(name), namespace: None, attributes }, out)?;
@@ -703,8 +766,12 @@ pub struct Parser<'a> {
     lexer: Lexer<'a>,
     state: State<'a>,
     /// Events produced but not yet returned by `next_event`.
-    out: Out<'a>,
+    out: Queue<'a>,
+    /// An error found after the events still in `out`, returned after them.
+    failed: Option<XmlError>,
     done: bool,
+    /// Line and column for events' and errors' offsets, when asked.
+    lines: LineMap<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -712,7 +779,10 @@ impl<'a> Parser<'a> {
     /// no namespace processing, no external entities, default
     /// [`ExpansionLimits`].
     pub fn new(src: &'a str) -> Self {
-        Self { src, lexer: Lexer::new(src), state: State::new(), out: VecDeque::new(), done: false }
+        // A byte order mark takes no column (as `Lexer::new` skips it).
+        let bom = if src.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+        let lines = LineMap::new(src, Position::start(), false, bom);
+        Self { src, lexer: Lexer::new(src), state: State::new(), out: VecDeque::new(), failed: None, done: false, lines }
     }
 
     /// Select the XML 1.0 edition whose Name rules apply. Default:
@@ -783,23 +853,45 @@ impl<'a> Parser<'a> {
 
     /// Produce the next event, or `Ok(None)` at end of well-formed input.
     pub fn next_event(&mut self) -> Result<Option<Event<'a>>> {
-        self.fill()?;
+        self.fill().map_err(|e| e.resolve(&self.lines))?;
         Ok(self.out.pop_front().map(|(event, _, _)| event))
     }
 
     /// Like [`next_event`](Self::next_event), with the event's [`Span`]
-    /// and the source text it came from.
-    pub fn next_located(&mut self) -> Result<Option<Located<'a>>> {
-        self.fill()?;
+    /// and the source text it came from. The event borrows the parser, for
+    /// [`Located::start_position`]; its event and text borrow only the
+    /// document.
+    pub fn next_located(&mut self) -> Result<Option<Located<'_>>> {
+        self.fill().map_err(|e| e.resolve(&self.lines))?;
         Ok(self.out.pop_front().map(|(event, span, entity_raw)| {
-            let raw = self.src.get(span.start.byte_offset..span.end.byte_offset).unwrap_or("");
+            let span = Span { start: span.start.byte_offset, end: span.end.byte_offset };
+            let raw = self.src.get(span.start..span.end).unwrap_or("");
             // The input is the text itself.
-            Located { event, span, raw, input_start: span.start.byte_offset, entity_raw }
+            Located { event, span, raw, input_start: span.start, entity_raw, lines: Positions(&self.lines) }
         }))
     }
 
     /// Parse until an event is ready in `out`, or the input is done.
     fn fill(&mut self) -> Result<()> {
+        if !self.out.is_empty() {
+            return Ok(());
+        }
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
+        match self.parse_some() {
+            // Events delivered before the error come first, as when
+            // streaming.
+            Err(e) if !self.out.is_empty() => {
+                self.failed = Some(e);
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
+    /// Parse until an event is ready in `out`, or the input is done.
+    fn parse_some(&mut self) -> Result<()> {
         loop {
             if !self.out.is_empty() || self.done {
                 return Ok(());
@@ -807,14 +899,18 @@ impl<'a> Parser<'a> {
             if self.state.step_entity(&mut self.out)? {
                 continue;
             }
-            let start = self.lexer.position();
+            let start = self.lexer.here();
             self.state.last_pos = start;
-            match self.lexer.next_token()? {
+            self.lexer.set_in_content(self.state.in_content());
+            match self.lexer.next_raw()? {
                 Some(tok) => {
-                    self.state.span = Span { start, end: self.lexer.position() };
-                    self.state.direct_bytes = self.lexer.position().byte_offset as u64;
+                    self.state.span = TokenSpan { start, end: self.lexer.here() };
+                    self.state.direct_bytes = self.lexer.here().byte_offset as u64;
                     let dtd = self.lexer.take_dtd();
                     self.state.handle(tok, dtd, &mut self.out)?;
+                    if self.state.spare_attrs.capacity() != 0 {
+                        self.lexer.give_attrs(std::mem::take(&mut self.state.spare_attrs));
+                    }
                 }
                 None => {
                     self.state.finish()?;
@@ -853,3 +949,19 @@ pub(crate) fn check_unique_attrs(attrs: &[crate::token::Attr<'_>], fixed_pos: Op
     }
     Ok(())
 }
+
+/// Where `name` (a Name) stops being a QName: at a leading colon, at the
+/// character after a colon if that can't start a name (the end of the
+/// name if none follows), or at a second colon; `None` if it is one.
+fn qname_error_at(name: &str, edition: Edition) -> Option<usize> {
+    let colon = name.find(':')?;
+    if colon == 0 {
+        return Some(0);
+    }
+    let local = &name[colon + 1..];
+    match local.chars().next() {
+        Some(c) if c != ':' && is_name_start_char(c, edition) => local.find(':').map(|j| colon + 1 + j),
+        _ => Some(colon + 1),
+    }
+}
+

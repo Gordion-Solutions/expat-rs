@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::chars::{is_name_char, is_name_start_char, Edition};
 use crate::error::{ErrorKind, Position, Result, XmlError};
-use crate::event::{Attribute, EntityRaw, Event, Span};
+use crate::event::{Attribute, EntityRaw, Event, TokenSpan};
 use crate::parser::Out;
 
 pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -106,21 +106,21 @@ impl Namespaces {
     pub fn process<'a>(
         &mut self,
         event: Event<'a>,
-        span: Span,
+        span: TokenSpan,
         entity_raw: EntityRaw,
         pos: Position,
-        out: &mut Out<'a>,
+        out: &mut Out<'_, 'a>,
     ) -> Result<()> {
         match event {
             Event::StartElement { name, attributes, .. } => self.start(name, attributes, span, entity_raw, pos, out),
             Event::EndElement(name) => {
                 let scope = self.scopes.pop().unwrap_or_default();
-                out.push_back((Event::EndElement(name), span, entity_raw.clone()));
+                out.event(Event::EndElement(name), span, entity_raw.clone());
                 for (prefix, _) in scope.into_iter().rev() {
                     if let Some(stack) = self.bindings.get_mut(prefix.as_deref().unwrap_or("")) {
                         stack.pop();
                     }
-                    out.push_back((Event::EndNamespace { prefix: prefix.map(Cow::Owned) }, span, entity_raw.clone()));
+                    out.event(Event::EndNamespace { prefix: prefix.map(Cow::Owned) }, span, entity_raw.clone());
                 }
                 Ok(())
             }
@@ -135,14 +135,14 @@ impl Namespaces {
             // A parser for the entity's content resolves prefixes as here.
             Event::ExternalEntityRef { name, system_id, public_id, mut context } => {
                 context.0.namespaces = Some(self.in_scope());
-                out.push_back((Event::ExternalEntityRef { name, system_id, public_id, context }, span, entity_raw));
+                out.event(Event::ExternalEntityRef { name, system_id, public_id, context }, span, entity_raw);
                 Ok(())
             }
             Event::SkippedEntity(ref name) if name.contains(':') => {
                 Err(error(pos, ErrorKind::InvalidToken, format!("entity name {name:?} contains a colon")))
             }
             other => {
-                out.push_back((other, span, entity_raw));
+                out.event(other, span, entity_raw);
                 Ok(())
             }
         }
@@ -152,14 +152,39 @@ impl Namespaces {
         &mut self,
         name: Cow<'a, str>,
         attributes: Vec<Attribute<'a>>,
-        span: Span,
+        span: TokenSpan,
         entity_raw: EntityRaw,
         pos: Position,
-        out: &mut Out<'a>,
+        out: &mut Out<'_, 'a>,
+    ) -> Result<()> {
+        let result = self.start_element(name, attributes, span, entity_raw.clone(), pos, out);
+        if result.is_err() {
+            // The declarations reported for an element in error are ended
+            // again, innermost first, as libexpat ends them.
+            for (prefix, _) in self.scopes.pop().unwrap_or_default().into_iter().rev() {
+                if let Some(stack) = self.bindings.get_mut(prefix.as_deref().unwrap_or("")) {
+                    stack.pop();
+                }
+                out.event(Event::EndNamespace { prefix: prefix.map(Cow::Owned) }, span, entity_raw.clone());
+            }
+        }
+        result
+    }
+
+    /// `start`, leaving the element's scope (with the declarations
+    /// reported so far) on top of `scopes` whether it succeeds or not.
+    fn start_element<'a>(
+        &mut self,
+        name: Cow<'a, str>,
+        attributes: Vec<Attribute<'a>>,
+        span: TokenSpan,
+        entity_raw: EntityRaw,
+        pos: Position,
+        out: &mut Out<'_, 'a>,
     ) -> Result<()> {
         // Declarations first: they apply to the element's own name and
         // attributes (including declarations defaulted from the DTD).
-        let mut scope: Scope = Vec::new();
+        self.scopes.push(Vec::new());
         let is_decl = |a: &Attribute<'_>| a.name == "xmlns" || a.name.starts_with("xmlns:");
         let mut attributes = attributes;
         for a in attributes.iter().filter(|a| is_decl(a)) {
@@ -188,17 +213,16 @@ impl Namespaces {
                 _ => {}
             }
             let uri = (!uri.is_empty()).then(|| uri.to_string());
-            out.push_back((Event::StartNamespace {
+            out.event(Event::StartNamespace {
                 prefix: prefix.clone().map(Cow::Owned),
                 uri: uri.clone().map(Cow::Owned),
-            }, span, entity_raw.clone()));
+            }, span, entity_raw.clone());
             self.bindings.entry(prefix.clone().unwrap_or_default()).or_default().push(uri.clone());
-            scope.push((prefix, uri));
+            self.scopes.last_mut().expect("pushed above").push((prefix, uri));
         }
-        if !scope.is_empty() {
+        if self.scopes.last().is_some_and(|scope| !scope.is_empty()) {
             attributes.retain(|a| !is_decl(a));
         }
-        self.scopes.push(scope);
 
         // The element: prefixed names need a declared prefix; unprefixed
         // ones take the default namespace.
@@ -228,7 +252,7 @@ impl Namespaces {
                 }
             }
         }
-        out.push_back((Event::StartElement { name, namespace, attributes }, span, entity_raw));
+        out.event(Event::StartElement { name, namespace, attributes }, span, entity_raw);
         Ok(())
     }
 }

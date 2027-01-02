@@ -128,3 +128,29 @@ pub struct XmlDecl<'a> {
     /// `standalone="yes"` (`Some(true)`) or `"no"` (`Some(false)`), if given.
     pub standalone: Option<bool>,
 }
+
+/// An attribute list emptied for reuse, for tokens of any lifetime: the
+/// allocation is kept (an empty list holds nothing that borrows), so a
+/// start tag's attributes need not allocate when the last tag's did.
+pub(crate) fn recycle<'x, 'y>(mut list: Vec<Attr<'x>>) -> Vec<Attr<'y>> {
+    list.clear();
+    // Collected in place: the element types have the same layout.
+    list.into_iter().map(|_| unreachable!("the list is empty")).collect()
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_recycled_list_keeps_its_allocation() {
+        const P: crate::Position = crate::Position { line: 1, column: 1, byte_offset: 0 };
+        let text = String::from("a");
+        let mut list: Vec<super::Attr<'_>> = Vec::with_capacity(16);
+        list.push(super::Attr {
+            name: &text, value: &text, pos: P, value_pos: P,
+        });
+        let at = list.as_ptr() as usize;
+        let back: Vec<super::Attr<'static>> = super::recycle(list);
+        assert_eq!((back.len(), back.capacity(), back.as_ptr() as usize), (0, 16, at));
+    }
+}

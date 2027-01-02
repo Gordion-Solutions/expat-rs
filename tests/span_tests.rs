@@ -60,20 +60,44 @@ fn doctype_without_internal_subset_ends_at_its_close() {
 fn span_positions_agree_with_byte_offsets() {
     let src = "<a>\n  é<b x='y\nz'/>\r\n  <!--\n-->text</a>";
     let mut p = Parser::new(src);
-    while let Some(Located { span, raw, .. }) = p.next_located().unwrap() {
-        assert_eq!(raw, &src[span.start.byte_offset..span.end.byte_offset]);
-        for pos in [span.start, span.end] {
-            assert_eq!(pos, position_of(src, pos.byte_offset), "{raw:?}");
-        }
+    while let Some(l) = p.next_located().unwrap() {
+        assert_eq!(l.raw, &src[l.span.start..l.span.end]);
+        assert_eq!(l.start_position(), position_of(src, l.span.start), "{:?}", l.raw);
+        assert_eq!(l.end_position(), position_of(src, l.span.end), "{:?}", l.raw);
     }
 }
 
-/// Line and character column of a byte offset, counted from the start.
+/// Line and character column of a byte offset, counted from the start:
+/// `\r\n`, `\r` and `\n` each end a line.
 fn position_of(src: &str, byte: usize) -> Position {
-    let before = &src[..byte];
+    let before = src[..byte].replace("\r\n", "\n").replace('\r', "\n");
+    // A `\r` just before `byte` whose `\n` is after it ends its line already.
     let line = 1 + before.matches('\n').count() as u32;
     let col = 1 + before.rsplit('\n').next().unwrap().chars().count() as u32;
     Position { line, column: col, byte_offset: byte }
+}
+
+#[test]
+fn streaming_positions_match_whole_document_at_every_cut() {
+    let src = "<?xml version='1.0'?>\r\n<!DOCTYPE r [\n<!ENTITY e 'v'>\r]>\n<r a='1'>é\r\ntwo&e;\r<x\n/>漢</r>\n";
+    let positions = |l: &Located<'_>| (l.start_position(), l.end_position());
+    let mut whole = Vec::new();
+    let mut p = Parser::new(src);
+    while let Some(l) = p.next_located().unwrap() {
+        if !matches!(l.event, Event::Text(_)) {
+            whole.push(positions(&l));
+        }
+    }
+    for cut in 0..=src.len() {
+        let mut p = StreamParser::new();
+        let mut got = Vec::new();
+        let mut record = |l: Located<'_>| if !matches!(l.event, Event::Text(_)) { got.push(positions(&l)) };
+        p.feed_located(&src.as_bytes()[..cut], &mut record).unwrap();
+        p.feed_located(&src.as_bytes()[cut..], &mut record).unwrap();
+        p.finish_located(&mut record).unwrap();
+        assert_eq!(got, whole, "cut at {cut}");
+        assert_eq!(p.position(), position_of(src, src.len()), "cut at {cut}");
+    }
 }
 
 #[test]
@@ -93,7 +117,7 @@ fn streaming_spans_match_whole_document() {
 type Simple = (String, usize, usize, String);
 
 fn simple(l: &Located<'_>) -> Simple {
-    (kind(&l.event), l.span.start.byte_offset, l.span.end.byte_offset, l.raw.to_string())
+    (kind(&l.event), l.span.start, l.span.end, l.raw.to_string())
 }
 
 fn collect_whole(src: &str) -> Vec<Simple> {

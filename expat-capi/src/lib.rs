@@ -31,9 +31,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_ulonglong, c_void, CStr, CString};
 use std::ptr;
+use std::rc::Rc;
 
 use expat_rs::{
-    AmplificationLimits, ContentKind, ContentModel, Edition, EncodingMap, EntityContext, ErrorKind, Event, Located, MapEntry, Position, Quantifier, Span,
+    AmplificationLimits, ContentKind, ContentModel, Edition, EncodingMap, EntityContext, ErrorKind, Event, Located, MapEntry, Position, Positions, Quantifier, Span,
     StreamParser, XmlError,
 };
 // Public for Rust callers in the same build (the Python package).
@@ -214,6 +215,40 @@ enum Status {
     Failed,
 }
 
+/// Expanded names by namespace URI, then QName; and those without a
+/// namespace by QName alone, saving a lookup in documents without one.
+#[derive(Default)]
+struct NameTable {
+    plain: HashMap<Box<str>, Rc<CStr>>,
+    by_uri: HashMap<Box<str>, HashMap<Box<str>, Rc<CStr>>>,
+    /// Names in no namespace looked up lately, by a cheap hash of the
+    /// name, in front of `plain`: a document repeats a few names. Such a
+    /// name is reported as written, so the entry is the name itself, shared
+    /// with the table. Colliding names just miss and go to the table (whose
+    /// hashing resists chosen collisions), costing a comparison more.
+    recent: Vec<Option<Rc<CStr>>>,
+}
+
+const RECENT_SLOTS: usize = 64;
+
+/// The slot in `NameTable::recent` for `qname`.
+fn recent_slot(qname: &str) -> usize {
+    let b = qname.as_bytes();
+    let (first, last) = (b.first().copied().unwrap_or(0), b.last().copied().unwrap_or(0));
+    (b.len().wrapping_mul(31) ^ usize::from(first).wrapping_mul(7) ^ usize::from(last)) % RECENT_SLOTS
+}
+
+/// A start tag's attributes as C strings, kept between tags so each
+/// doesn't allocate them anew: the names, the NUL-terminated values in one
+/// block, and the pointer array.
+#[derive(Default)]
+struct AttsScratch {
+    names: Vec<Rc<CStr>>,
+    values: Vec<u8>,
+    ends: Vec<usize>,
+    atts: Vec<*const c_char>,
+}
+
 /// The object an `XML_Parser` points to.
 ///
 /// `#[repr(C)]` with the user data first: expat.h's `XML_GetUserData`
@@ -225,12 +260,20 @@ pub struct Shim {
     /// `XML_SetUnknownEncodingHandler`'s handler and its data.
     unknown_encoding: Cell<(UnknownEncodingHandler, *mut c_void)>,
     /// Expanded names of the open elements, innermost last, for end tags.
-    open: RefCell<Vec<CString>>,
+    open: RefCell<Vec<Rc<CStr>>>,
+    /// Expanded names made so far, by namespace URI (empty for none) and
+    /// QName: made once per distinct name, as libexpat keeps one entry per
+    /// element type and attribute name.
+    names: RefCell<NameTable>,
+    atts: RefCell<AttsScratch>,
     status: Cell<Status>,
     error: Cell<XML_Error>,
     /// Position reported by `XML_GetCurrent*`: the start of the event being
-    /// delivered, the error, or the end of what has been parsed.
+    /// delivered, the error, or the end of what has been parsed. While an
+    /// event is delivered, known by its byte offset only (see `at_offset`).
     pos: Cell<Position>,
+    /// Line and column for the event being delivered, while it is.
+    positions: Cell<Option<Positions<'static>>>,
     /// `pos` and `token_end` in input bytes (before decoding), for
     /// `XML_GetCurrentByteIndex` and `XML_GetCurrentByteCount`.
     input_pos: Cell<usize>,
@@ -371,9 +414,12 @@ impl Shim {
             handlers: Handlers::default(),
             unknown_encoding: Cell::new((None, ptr::null_mut())),
             open: RefCell::new(Vec::new()),
+            names: RefCell::new(NameTable::default()),
+            atts: RefCell::new(AttsScratch::default()),
             status: Cell::new(Status::NotStarted),
             error: Cell::new(XML_ERROR_NONE),
             pos: Cell::new(Position::start()),
+            positions: Cell::new(None),
             specified_atts: Cell::new(0),
             input_pos: Cell::new(0),
             input_end: Cell::new(0),
@@ -519,22 +565,18 @@ impl Shim {
         let parser = core.get_or_insert_with(|| self.make_parser());
         self.status.set(Status::Parsing);
         let mut deliver = |l: Located<'_>| {
-            if !self.stop_requested.get() {
-                self.dispatch(l);
-            } else if self.stop_in_empty_tag.get()
-                && matches!(l.event, Event::EndElement(_))
-                && Some(l.span) == self.current_span.get()
-            {
-                // The rest of the empty-element token the stop came in.
-                self.stop_in_empty_tag.set(false);
-                self.dispatch(l);
-            } else if self.stop_in_cdata_start.get() && matches!(l.event, Event::CData(_) | Event::EndCData) {
-                self.stop_in_cdata_start.set(false);
-                match &l.event {
-                    Event::CData(text) => self.cdata_first_token(text, l.raw, l.entity_raw.as_deref(), l.span.start, l.input_start),
-                    _ => self.dispatch(l),
-                }
+            // SAFETY: the lookup is only used while this event is delivered:
+            // it is cleared below, before `l` (and what it borrows) goes.
+            let positions = unsafe { std::mem::transmute::<Positions<'_>, Positions<'static>>(l.positions()) };
+            self.positions.set(Some(positions));
+            self.deliver(l);
+            // A stop reports positions after the event: find their lines and
+            // columns while they can be.
+            if self.stop_requested.get() {
+                self.pos.set(self.resolved(self.pos.get()));
+                self.token_end.set(self.resolved(self.token_end.get()));
             }
+            self.positions.set(None);
         };
         let mut result = parser.feed_located(input, &mut deliver);
         if result.is_ok() && is_final && !self.stop_requested.get() {
@@ -581,6 +623,35 @@ impl Shim {
                 self.input_pos.set(error_input.unwrap_or(parsed_input));
                 XML_STATUS_ERROR
             }
+        }
+    }
+
+    /// One event from the parser: delivered, or after a stop, what
+    /// libexpat still delivers of the token the stop came in.
+    fn deliver(&self, l: Located<'_>) {
+        if !self.stop_requested.get() {
+            self.dispatch(l);
+        } else if self.stop_in_empty_tag.get()
+            && matches!(l.event, Event::EndElement(_))
+            && Some(l.span) == self.current_span.get()
+        {
+            // The rest of the empty-element token the stop came in.
+            self.stop_in_empty_tag.set(false);
+            self.dispatch(l);
+        } else if self.stop_in_cdata_start.get() && matches!(l.event, Event::CData(_) | Event::EndCData) {
+            self.stop_in_cdata_start.set(false);
+            match &l.event {
+                Event::CData(text) => self.cdata_first_token(text, l.raw, l.entity_raw.as_deref(), at_offset(l.span.start), l.input_start),
+                _ => self.dispatch(l),
+            }
+        }
+    }
+
+    /// `p` with its line and column, if it is known by its offset only.
+    fn resolved(&self, p: Position) -> Position {
+        match (p.line, self.positions.get()) {
+            (0, Some(positions)) => positions.at(p.byte_offset),
+            _ => p,
         }
     }
 
@@ -817,6 +888,10 @@ fn is_uri_char(c: u8) -> bool {
 }
 
 fn is_source(text: &str, raw: &str) -> bool {
+    // Usually the text is the source itself.
+    if std::ptr::eq(text, raw) {
+        return true;
+    }
     if raw.contains('\r') {
         raw.replace("\r\n", "\n").replace('\r', "\n") == text
     } else {
@@ -1014,6 +1089,57 @@ fn error_code(kind: ErrorKind) -> XML_Error {
 // ─── event dispatch ───────────────────────────────────────────────────────
 
 /// A C string for a callback argument (XML text never contains NUL).
+/// A place in the document known by its byte offset only (line 0): its
+/// line and column are found when asked for (`Shim::resolved`), while the
+/// event it is in is delivered.
+fn at_offset(offset: usize) -> Position {
+    Position { line: 0, column: 0, byte_offset: offset }
+}
+
+/// `p` moved on past `s`, known by its offset only.
+fn past(p: Position, s: &str) -> Position {
+    at_offset(p.byte_offset + s.len())
+}
+
+/// The number of characters in `s`, and of those beyond U+FFFF, from its
+/// bytes eight at a time: every byte but a continuation byte starts a
+/// character, and a lead byte from 0xF0 one beyond U+FFFF.
+fn utf8_counts(s: &str) -> (usize, usize) {
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    let chunks = s.as_bytes().chunks_exact(8);
+    let rest = chunks.remainder();
+    let (mut continuations, mut beyond) = (0, 0);
+    for c in chunks {
+        let v = u64::from_ne_bytes(c.try_into().expect("eight bytes"));
+        continuations += (v & !(v << 1) & HIGHS).count_ones() as usize;
+        beyond += (v & (v << 1) & (v << 2) & (v << 3) & HIGHS).count_ones() as usize;
+    }
+    continuations += rest.iter().filter(|&&b| b & 0xC0 == 0x80).count();
+    beyond += rest.iter().filter(|&&b| b >= 0xF0).count();
+    (s.len() - continuations, beyond)
+}
+
+/// The offset of the first `\n` or `\r` in `bytes`, eight bytes at a time.
+fn line_end(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    // The top bit of each byte equal to `b`, exactly.
+    let eq = |v: u64, b: u8| {
+        let x = v ^ (ONES * u64::from(b));
+        !(((x & !HIGHS) + !HIGHS) | x) & HIGHS
+    };
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let v = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("eight bytes"));
+        let m = eq(v, b'\n') | eq(v, b'\r');
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    bytes[i..].iter().position(|&b| b == b'\n' || b == b'\r').map(|j| i + j)
+}
+
 fn cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
 }
@@ -1045,6 +1171,52 @@ impl Shim {
     /// The name a namespace-processing libexpat reports: `uri<sep>local`,
     /// with `<sep>prefix` added when triplets are on; names in no namespace
     /// stay as written.
+    /// [`expanded_name`](Self::expanded_name), made once per distinct name.
+    fn name_of(&self, qname: &str, namespace: Option<&str>) -> Rc<CStr> {
+        let Ok(mut names) = self.names.try_borrow_mut() else {
+            return self.expanded_name(qname, namespace).into();
+        };
+        // Only a namespace parser expands names with the URI.
+        let namespace = namespace.filter(|_| self.ns_sep.is_some());
+        if namespace.is_some() {
+            return self.name_in_tables(&mut names, qname, namespace);
+        }
+        let slot = recent_slot(qname);
+        if let Some(Some(name)) = names.recent.get(slot) {
+            if name.to_bytes() == qname.as_bytes() {
+                return name.clone();
+            }
+        }
+        let name = self.name_in_tables(&mut names, qname, None);
+        // (A name with a NUL, which XML doesn't allow, is not kept.)
+        if name.to_bytes() == qname.as_bytes() {
+            if names.recent.is_empty() {
+                names.recent.resize(RECENT_SLOTS, None);
+            }
+            names.recent[slot] = Some(name.clone());
+        }
+        name
+    }
+
+    /// `name_of` through the tables.
+    fn name_in_tables(&self, names: &mut NameTable, qname: &str, namespace: Option<&str>) -> Rc<CStr> {
+        let table = match namespace {
+            None => &mut names.plain,
+            Some(uri) => {
+                if !names.by_uri.contains_key(uri) {
+                    names.by_uri.insert(uri.into(), HashMap::new());
+                }
+                names.by_uri.get_mut(uri).expect("inserted")
+            }
+        };
+        if let Some(n) = table.get(qname) {
+            return n.clone();
+        }
+        let n: Rc<CStr> = self.expanded_name(qname, namespace).into();
+        table.insert(qname.into(), n.clone());
+        n
+    }
+
     fn expanded_name(&self, qname: &str, namespace: Option<&str>) -> CString {
         match (self.ns_sep, namespace) {
             (Some(sep), Some(uri)) => {
@@ -1104,13 +1276,16 @@ impl Shim {
             && is_entity_reference(l.raw)
             && !matches!(l.event, Event::ExternalEntityRef { .. } | Event::SkippedEntity(_))
         {
-            let span = (l.span.start.byte_offset, l.span.end.byte_offset);
+            let span = (l.span.start, l.span.end);
             if self.unexpanded.get() == Some(span) {
                 return;
             }
             self.unexpanded.set(Some(span));
             let name = &l.raw[1..l.raw.len() - 1];
-            Located { event: Event::SkippedEntity(name.into()), span: l.span, raw: l.raw, input_start: l.input_start, entity_raw: None }
+            let mut l = l;
+            l.event = Event::SkippedEntity(name.into());
+            l.entity_raw = None;
+            l
         } else {
             self.unexpanded.set(None);
             l
@@ -1130,7 +1305,7 @@ impl Shim {
                 let at = decl_trigger(event, l.raw).unwrap_or(0);
                 let before = &l.raw[..at];
                 (
-                    l.span.start.advance(before),
+                    at_offset(l.span.start + before.len()),
                     l.input_start + self.input_len(before),
                     l.input_start + self.input_len(l.raw),
                 )
@@ -1138,7 +1313,7 @@ impl Shim {
         };
         self.pos.set(pos);
         self.current_span.set(Some(l.span));
-        self.token_end.set(l.span.end);
+        self.token_end.set(at_offset(l.span.end));
         self.input_pos.set(input_pos);
         self.input_end.set(input_end);
         self.in_entity.set(is_entity_reference(l.raw));
@@ -1238,22 +1413,44 @@ impl Shim {
                     attributes.iter().position(|a| a.name == id.as_str())
                 });
                 self.id_index.set(id.map_or(-1, |i| 2 * i as c_int));
-                let n = self.expanded_name(&name, namespace.as_deref());
+                let n = self.name_of(&name, namespace.as_deref());
                 if let Ok(mut open) = self.open.try_borrow_mut() {
                     open.push(n.clone());
                 }
                 match h.start_element.get() {
                     Some(f) => {
-                        let strings: Vec<CString> = attributes
-                            .iter()
-                            .flat_map(|a| [self.expanded_name(&a.name, a.namespace.as_deref()), cstr(&a.value)])
-                            .collect();
-                        let mut atts: Vec<*const c_char> = strings.iter().map(|s| s.as_ptr()).collect();
+                        // Taken for the call: a handler may start another
+                        // parse (of an external entity) on this one.
+                        let mut scratch = self.atts.take();
+                        let AttsScratch { names, values, ends, atts } = &mut scratch;
+                        names.clear();
+                        values.clear();
+                        ends.clear();
+                        atts.clear();
+                        for a in attributes.iter() {
+                            names.push(self.name_of(&a.name, a.namespace.as_deref()));
+                            // A NUL in a value ends it, as `cstr` would make it
+                            // empty: libexpat's C strings can't hold one.
+                            let v = a.value.as_bytes();
+                            values.extend_from_slice(if v.contains(&0) { &[] } else { v });
+                            values.push(0);
+                            ends.push(values.len());
+                        }
+                        // The pointers are taken once `values` is complete,
+                        // so it no longer moves.
+                        let mut start = 0;
+                        for (name, end) in names.iter().zip(ends.iter()) {
+                            atts.push(name.as_ptr());
+                            atts.push(values[start..].as_ptr().cast());
+                            start = *end;
+                        }
                         atts.push(ptr::null());
                         // SAFETY: registered StartElementHandler; the name and
                         // the null-terminated name/value array of C strings
                         // stay valid for the call.
                         unsafe { f(ud, n.as_ptr(), atts.as_mut_ptr()) };
+                        names.clear();
+                        self.atts.replace(scratch);
                         if self.stop_requested.get() && l.raw.ends_with("/>") {
                             self.stop_in_empty_tag.set(true);
                         }
@@ -1266,13 +1463,13 @@ impl Shim {
             Event::EndElement(name) => {
                 // libexpat reports the end with the start tag's expanded
                 // name; expat-rs's EndElement carries the QName.
-                let n = self.open.try_borrow_mut().ok().and_then(|mut o| o.pop()).unwrap_or_else(|| cstr(&name));
+                let n = self.open.try_borrow_mut().ok().and_then(|mut o| o.pop()).unwrap_or_else(|| cstr(&name).into());
                 let is_empty_tag = |raw: &str| raw.starts_with('<') && raw.ends_with("/>");
                 let empty_tag = is_empty_tag(l.raw);
                 if empty_tag && h.start_element.get().is_some() {
                     // An empty element's end comes at the end of its tag
                     // once the start has gone to a start handler.
-                    self.pos.set(l.span.end);
+                    self.pos.set(at_offset(l.span.end));
                     self.input_pos.set(self.input_end.get());
                 }
                 if is_empty_tag(default_raw) {
@@ -1290,7 +1487,7 @@ impl Shim {
                     None => {}
                 }
             }
-            Event::Text(text) => self.character_data(&text, l.raw, from, l.span.start, l.input_start),
+            Event::Text(text) => self.character_data(&text, l.raw, from, at_offset(l.span.start), l.input_start),
             // CDATA sections come in pieces (`with_cdata_pieces`), their
             // text as far as the input goes, as libexpat delivers it.
             Event::StartCData => {
@@ -1305,7 +1502,7 @@ impl Shim {
                     self.stop_in_cdata_start.set(true);
                 }
             }
-            Event::CData(text) => self.cdata_text(&text, l.raw, from, l.span.start, l.input_start),
+            Event::CData(text) => self.cdata_text(&text, l.raw, from, at_offset(l.span.start), l.input_start),
             Event::EndCData => {
                 match h.end_cdata.get() {
                     // SAFETY: registered EndCdataSectionHandler.
@@ -1539,7 +1736,7 @@ impl Shim {
                 if h.default.get().is_none() || self.in_doctype.get().is_none() {
                     return;
                 }
-                let span = (l.span.start.byte_offset, l.span.end.byte_offset);
+                let span = (l.span.start, l.span.end);
                 if self.decl_span.replace(Some(span)) == Some(span) {
                     return; // another attribute of an ATTLIST already dealt with
                 }
@@ -1722,10 +1919,10 @@ impl Shim {
             // One pass over the declaration, from default to default.
             let mut defaults = attlist_defaults(l.raw);
             defaults.sort_by_key(|&(_, at)| at);
-            let (mut from, mut pos, mut input) = (0, l.span.start, l.input_start);
+            let (mut from, mut pos, mut input) = (0, at_offset(l.span.start), l.input_start);
             let mut places = HashMap::new();
             for (name, at) in defaults {
-                pos = pos.advance(&l.raw[from..at]);
+                pos = past(pos, &l.raw[from..at]);
                 input += self.input_len(&l.raw[from..at]);
                 from = at;
                 places.entry(name.to_string()).or_insert((pos, input));
@@ -1734,7 +1931,7 @@ impl Shim {
             *cache = Some(AttlistPlaces { key, places, end });
         }
         let c = cache.as_ref().expect("filled above");
-        let (pos, input) = c.places.get(attribute).copied().unwrap_or((l.span.start, l.input_start));
+        let (pos, input) = c.places.get(attribute).copied().unwrap_or((at_offset(l.span.start), l.input_start));
         (pos, input, c.end)
     }
 
@@ -1784,7 +1981,7 @@ impl Shim {
                 return;
             }
             self.character_data(t, r, None, at.0, at.1);
-            at = (at.0.advance(r), at.1 + self.input_len(r));
+            at = (past(at.0, r), at.1 + self.input_len(r));
         }
     }
 
@@ -1792,12 +1989,18 @@ impl Shim {
     /// came from (see `Located::entity_raw`), which the default handler
     /// gets instead of `raw`.
     fn character_data(&self, text: &str, raw: &str, from: Option<&str>, start: Position, start_input: usize) {
+        // Nothing receives it: skip the per-line work. The positions it
+        // would set are only read in handlers, and are set again before the
+        // next one and when the parse call returns.
+        if self.handlers.character_data.get().is_none() && self.handlers.default.get().is_none() {
+            return;
+        }
         if from.is_none() && is_source(text, raw) {
             let bytes = raw.as_bytes();
             let (mut at, mut piece_start, mut i) = ((start, start_input), 0, 0);
             while i < bytes.len() {
                 if bytes[i] != b'\n' && bytes[i] != b'\r' {
-                    i += 1;
+                    i += line_end(&bytes[i..]).unwrap_or(bytes.len() - i);
                     continue;
                 }
                 if piece_start < i {
@@ -1844,7 +2047,7 @@ impl Shim {
     /// One piece of character data from the source at `at` (position,
     /// input offset); returns the place after it.
     fn char_piece(&self, text: &str, raw: &str, at: (Position, usize)) -> (Position, usize) {
-        let end = (at.0.advance(raw), at.1 + self.input_len(raw));
+        let end = (past(at.0, raw), at.1 + self.input_len(raw));
         self.pos.set(at.0);
         self.input_pos.set(at.1);
         self.token_end.set(end.0);
@@ -1858,9 +2061,10 @@ impl Shim {
     /// in the single-byte encodings libexpat converts, else its length.
     fn input_len(&self, s: &str) -> usize {
         if self.utf16.get() {
-            s.chars().map(|c| if c as u32 > 0xFFFF { 4 } else { 2 }).sum()
+            let (chars, beyond) = utf8_counts(s);
+            2 * chars + 2 * beyond
         } else if self.chunk_text.get() {
-            s.chars().count()
+            utf8_counts(s).0
         } else {
             s.len()
         }
@@ -2152,14 +2356,14 @@ pub extern "C" fn XML_ErrorString(code: XML_Error) -> *const XML_LChar {
 #[no_mangle]
 pub unsafe extern "C" fn XML_GetCurrentLineNumber(parser: XML_Parser) -> XML_Size {
     // SAFETY: see `shim`.
-    unsafe { shim(parser) }.map_or(0, |p| p.pos.get().line as XML_Size)
+    unsafe { shim(parser) }.map_or(0, |p| p.resolved(p.pos.get()).line as XML_Size)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn XML_GetCurrentColumnNumber(parser: XML_Parser) -> XML_Size {
     // libexpat's columns are 0-based; expat-rs's are 1-based.
     // SAFETY: see `shim`.
-    unsafe { shim(parser) }.map_or(0, |p| p.column(p.pos.get()))
+    unsafe { shim(parser) }.map_or(0, |p| p.column(p.resolved(p.pos.get())))
 }
 
 #[no_mangle]
@@ -2326,6 +2530,7 @@ pub unsafe extern "C" fn XML_SetReturnNSTriplet(parser: XML_Parser, do_nst: c_in
     if let Some(p) = unsafe { shim(parser) } {
         if p.status.get() == Status::NotStarted {
             p.ns_triplets.set(do_nst != 0);
+            *p.names.borrow_mut() = NameTable::default();
         }
     }
 }
@@ -2640,5 +2845,35 @@ mod feature_tests {
         let limits = expat_rs::AmplificationLimits::default();
         assert_eq!(BLAP_MAX_AMP as f64, limits.maximum_factor as f64);
         assert_eq!(BLAP_ACT_THRES as u64, limits.activation_threshold);
+    }
+}
+
+#[cfg(test)]
+mod line_end_tests {
+    #[test]
+    fn utf8_counts_match_counting_characters() {
+        let alphabet = ["a", "é", "漢", "𝄞", "\u{7F}", "\u{80}"];
+        let n = alphabet.len();
+        for len in 0..=12u32 {
+            for mut code in 0..n.pow(len.min(6)) {
+                let s: String = (0..len).map(|_| { let c = alphabet[code % n]; code /= n; c }).collect();
+                let want = (s.chars().count(), s.chars().filter(|&c| c as u32 > 0xFFFF).count());
+                assert_eq!(super::utf8_counts(&s), want, "{s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn line_end_finds_the_first_line_end() {
+        let alphabet = [b'a', b'\n', b'\r', 0x0A ^ 0x80, 0x0D ^ 0x80, 0xFF, 0x00, 0x8A];
+        for len in 0..20usize {
+            for seed in 0..500u32 {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| alphabet[(seed.wrapping_mul(2_654_435_761).rotate_left(i as u32 * 3) as usize) % alphabet.len()])
+                    .collect();
+                let plain = bytes.iter().position(|&b| b == b'\n' || b == b'\r');
+                assert_eq!(super::line_end(&bytes), plain, "{bytes:?}");
+            }
+        }
     }
 }

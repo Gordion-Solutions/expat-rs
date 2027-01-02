@@ -116,6 +116,7 @@ pub(crate) enum DtdDecl {
         /// Default value as written between the quotes (plain or #FIXED);
         /// `None` for #REQUIRED and #IMPLIED.
         default: Option<String>,
+        /// Where the default's literal starts, for errors in it.
         pos: Position,
     },
     /// A processing instruction in the internal subset (§2.6).
@@ -170,6 +171,11 @@ impl EntityTable {
     pub(crate) fn get(&self, name: &str) -> Option<&EntityDef> {
         self.entities.get(name)
     }
+
+    /// The entity's name as stored, and its definition.
+    pub(crate) fn get_named(&self, name: &str) -> Option<(&str, &EntityDef)> {
+        self.entities.get_key_value(name).map(|(k, d)| (k.as_str(), d))
+    }
 }
 
 /// A declared attribute, from `<!ATTLIST>` (§3.3).
@@ -199,6 +205,11 @@ pub(crate) struct ElementAtts {
 
 impl ElementAtts {
     pub fn get(&self, name: &str) -> Option<&AttDecl> {
+        // A few declarations are found faster by comparing names than by
+        // hashing; many by the index, so a lookup is never linear in them.
+        if self.decls.len() <= 8 {
+            return self.decls.iter().find(|d| d.name == name);
+        }
         self.index.get(name).map(|&i| &self.decls[i])
     }
 }
